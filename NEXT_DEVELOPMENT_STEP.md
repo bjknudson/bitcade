@@ -61,3 +61,99 @@ Phase 5 to-do list:
   with a reason.
 - [x] Add focused tests for metadata validation, database migration, leaderboard
   ranking, browser score submission, tag validation, and moderation.
+
+## Phase 6 to-do list: make student upload actually work
+
+Field status: the Pi install runs 8 games and admin upload works well. Student
+upload has not been effective in practice. The friction is structural, not
+cosmetic, so treat this as a flow redesign rather than a wording pass.
+
+Why the current flow stalls:
+
+- `current_screen_code` (`bitcade/app.py:2032`) rotates every 120 seconds and
+  `require_screen_code` accepts only the current and previous window, so a code
+  lives 2-4 minutes. A student has to read the code off the cabinet, walk back
+  to their own device, and finish the upload inside that window.
+- The code is rendered only by `render_local_student_code` at `/student/code`,
+  which `is_local_request` restricts to `127.0.0.1`. The play menu never shows
+  it, so somebody has to drive the kiosk to a separate page first. `README.md`
+  describes the code as "shown on the Bitcade play screen", which does not match
+  the code.
+- A failed validation means the code has usually expired, so every retry costs
+  another trip to the cabinet.
+- Validation errors surface as single-line `ValueError` strings, so a student
+  cannot tell which of several package problems to fix first.
+
+To-do:
+
+- [ ] Decide the intended classroom model for student upload: a long-lived
+  per-class code, a per-student one-time code issued from admin, or a teacher
+  "upload window" that opens access for a set period. The current 2-minute
+  rotating code assumes the student is standing at the cabinet.
+- [ ] Extend the screen-code lifetime, or add a teacher-controlled upload
+  window, so a student can finish a package on their own device without a
+  round trip.
+- [ ] Show the current upload code on the `/play` kiosk screen, or correct
+  `README.md` to describe the `/student/code` page instead.
+- [ ] Keep the submitted code valid across a failed validation attempt so a
+  retry does not require a new trip to the cabinet.
+- [ ] Replace single-line upload errors with a per-check validation report that
+  lists every problem found, each with the file involved and the fix.
+- [ ] Add a pre-upload self-check students can run on their own zip before they
+  touch the cabinet, either as a local script or a page that validates without
+  storing anything.
+- [ ] Add the project checklist and preview-before-submission items from
+  roadmap Phase 6, so a student sees their game running before a teacher does.
+- [ ] Confirm which editor exports students actually use, then verify the
+  p5.js, Scratch, and MakeCode guides match what those tools emit today.
+- [ ] Instrument failed student uploads with a rejection-reason log so the next
+  round of fixes targets the real failure modes rather than guesses.
+
+## Network security hardening
+
+Bitcade binds `0.0.0.0:8080` over plain HTTP (`bitcade/app.py:5486`) and sits on
+a school network, so every item below is reachable by anything else on that
+network. What is already sound: session cookies are HMAC-SHA256 signed, scoped
+to `/admin`, `HttpOnly`, `SameSite=Lax`, and time-limited; `scripts/install-pi.sh`
+generates a random `BITCADE_SECRET_KEY` and writes it `640`; zip extraction uses
+an extension allowlist plus `safe_package_path`, so path traversal and stray
+file types are handled.
+
+To-do, roughly highest risk first:
+
+- [ ] Verify the deployed Pi is not running the `.env.example` value
+  `BITCADE_SECRET_KEY=change-me-before-students-use-this`. That key signs admin
+  session cookies and seeds `current_screen_code`, so a known key lets anyone on
+  the network forge an admin session and compute the upload code. The installer
+  generates a random key, but a hand-rolled install that copied
+  `.env.example` would not have one.
+- [ ] Add rate limiting and temporary lockout to `/admin/login`. There is no
+  attempt throttle today, so the admin password can be guessed at line speed.
+- [ ] Add attempt throttling to the student upload code check. A 6-digit code
+  with no throttle is brute-forceable well inside its validity window.
+- [ ] Decide whether `/scores/submit` (`bitcade/app.py:2104`) needs
+  authentication or throttling. It accepts unauthenticated score values for any
+  approved game, so leaderboards can be poisoned from any device on the network.
+- [ ] Cap decompressed package size during extraction, not just the 250 MB
+  compressed upload limit. A small zip can currently expand until the SD card
+  fills.
+- [ ] Decide the exposure model: whether Bitcade should bind only the classroom
+  interface, sit behind a host firewall allowlist, or stay open. Document the
+  choice in the install strategy either way.
+- [ ] Consider TLS or an SSH-tunnel-only admin path. Today the admin password
+  and session cookie cross the classroom wifi in cleartext. Add `Secure` to the
+  session cookie if TLS lands.
+- [ ] Invalidate existing admin sessions when the admin password changes.
+  Sessions are signed with the long-lived secret key, so a password change does
+  not currently end an active session.
+- [ ] Review the Replit import path, which runs `pnpm install` and `pnpm build`
+  on uploaded code as the service user. This is arbitrary code execution by
+  design and admin-gated, but it deserves either a sandbox, a network-disabled
+  build, or an explicit warning in the admin UI.
+- [ ] Review how Python/Pygame games are launched as host subprocesses and
+  decide whether they need a sandbox or resource limits.
+- [ ] Add CSRF tokens to admin POST forms if the admin cookie ever loosens from
+  `SameSite=Lax`, which is what currently blocks cross-site form posts.
+- [ ] Note for the roadmap: `wsgiref.simple_server` is single-threaded, so any
+  slow or large request blocks every other request. That is an availability
+  concern as much as a performance one.
