@@ -86,17 +86,23 @@ Why the current flow stalls:
 
 To-do:
 
-- [ ] Decide the intended classroom model for student upload: a long-lived
-  per-class code, a per-student one-time code issued from admin, or a teacher
-  "upload window" that opens access for a set period. The current 2-minute
-  rotating code assumes the student is standing at the cabinet.
-- [ ] Extend the screen-code lifetime, or add a teacher-controlled upload
-  window, so a student can finish a package on their own device without a
-  round trip.
-- [ ] Show the current upload code on the `/play` kiosk screen, or correct
-  `README.md` to describe the `/student/code` page instead.
-- [ ] Keep the submitted code valid across a failed validation attempt so a
-  retry does not require a new trip to the cabinet.
+- [x] Decide the intended classroom model for student upload. Decided: the
+  rotating cabinet code stays as proof the student is in the room, and entering
+  it once at `/student/unlock` gives that device a signed 60-minute upload pass
+  (`bitcade_student_pass` cookie, scoped to `/student`).
+- [x] Let a student finish a package on their own device without a round trip.
+  The device pass replaces a longer code lifetime; the code itself still rotates
+  every 120 seconds.
+- [x] Show the current upload code on the `/play` kiosk screen. It renders only
+  for requests from the cabinet itself (`is_local_request`), refreshes from the
+  cabinet-only `/student/code.json`, and can be turned off in Branding.
+- [x] Keep upload access across a failed validation attempt. The pass covers
+  retries, and the background uploader keeps the form filled in on failure.
+- [x] Show the student upload address on the kiosk, the `/student/code` page,
+  and the admin page, from `BITCADE_PUBLIC_URL`, a verified `.local` name, and
+  detected IPv4 addresses.
+- [x] Upload in the background with a progress bar, show errors inline, and
+  warn before leaving the page mid-upload.
 - [ ] Replace single-line upload errors with a per-check validation report that
   lists every problem found, each with the file involved and the fix.
 - [ ] Add a pre-upload self-check students can run on their own zip before they
@@ -129,8 +135,9 @@ To-do, roughly highest risk first:
   `.env.example` would not have one.
 - [ ] Add rate limiting and temporary lockout to `/admin/login`. There is no
   attempt throttle today, so the admin password can be guessed at line speed.
-- [ ] Add attempt throttling to the student upload code check. A 6-digit code
-  with no throttle is brute-forceable well inside its validity window.
+- [x] Add attempt throttling to the student upload code check. A device is
+  locked out after 8 wrong codes in 10 minutes (`check_screen_code`). Counts are
+  kept in memory per remote address and reset on restart.
 - [ ] Decide whether `/scores/submit` (`bitcade/app.py:2104`) needs
   authentication or throttling. It accepts unauthenticated score values for any
   approved game, so leaderboards can be poisoned from any device on the network.
@@ -154,6 +161,14 @@ To-do, roughly highest risk first:
   decide whether they need a sandbox or resource limits.
 - [ ] Add CSRF tokens to admin POST forms if the admin cookie ever loosens from
   `SameSite=Lax`, which is what currently blocks cross-site form posts.
-- [ ] Note for the roadmap: `wsgiref.simple_server` is single-threaded, so any
-  slow or large request blocks every other request. That is an availability
-  concern as much as a performance one.
+- [x] Replace the single-threaded `wsgiref` server. `make_bitcade_server` now
+  serves each connection on a thread and drops connections idle for 60 seconds.
+  Before this, one idle browser preconnect or stalled upload froze every
+  request, including the kiosk menu.
+- [x] Fix uploads hanging until the browser gave up. `parse_upload_multipart`
+  read `wsgi.input` in 64 KB chunks, and wsgiref's input is the raw socket, so
+  the last partial chunk blocked until the client disconnected; the game only
+  installed after that. `RequestBody` now stops every read at Content-Length.
+  Introduced in 5c459d7.
+- [ ] Add a teacher action that ends all student upload passes early, for
+  example by mixing a stored epoch into `student_pass_signature`.

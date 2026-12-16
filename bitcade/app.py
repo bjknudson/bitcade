@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
@@ -21,10 +22,11 @@ from http.cookies import SimpleCookie
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from secrets import token_urlsafe
+from socketserver import ThreadingMixIn
 from time import time
 from typing import Any, BinaryIO
 from urllib.parse import parse_qs, quote, unquote
-from wsgiref.simple_server import make_server
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLE_GAMES_DIR = REPO_ROOT / "samples" / "games"
@@ -96,6 +98,16 @@ DEFAULT_ADMIN_USERNAME = "admin"
 DEFAULT_ADMIN_PASSWORD = "bitcade"
 PASSWORD_HASH_ITERATIONS = 210_000
 SESSION_SECONDS = 8 * 60 * 60
+STUDENT_PASS_SECONDS = 60 * 60
+STUDENT_PASS_COOKIE = "bitcade_student_pass"
+SCREEN_CODE_FAILURE_LIMIT = 8
+SCREEN_CODE_FAILURE_WINDOW_SECONDS = 10 * 60
+REQUEST_SOCKET_TIMEOUT_SECONDS = 60
+NETWORK_INFO_TTL_SECONDS = 30
+# After an early rejection, read and discard up to this much of the unread request body so the
+# browser receives the error response instead of a connection reset.
+MAX_DISCARD_BYTES = 8 * 1024 * 1024
+PASS_EXPIRED_MESSAGE = "This device's upload pass has expired. Enter the code shown on the Bitcade cabinet to unlock uploads again."
 VIRTUAL_CONTROLS = ("up", "down", "left", "right", "a", "b", "start")
 CABINET_PLAYER1_CONTROLS = ("up", "down", "left", "right", "a", "b", "start")
 CABINET_PLAYER2_CONTROLS = ("up", "down", "left", "right", "a", "b")
@@ -214,6 +226,7 @@ DEFAULT_BRANDING = {
     "tagline": "Choose a local game",
     "welcome_text": "Approved games are served from local Bitcade storage and launch on the Bitcade machine.",
     "student_upload_label": "Student upload code",
+    "show_student_upload": True,
     "logo_path": "",
     "mark_path": "",
     "layout": "arcade",
@@ -361,6 +374,68 @@ def load_local_env() -> None:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def detect_lan_ipv4_addresses() -> list[str]:
+    """Return the IPv4 addresses student devices can use to reach this machine, best first."""
+    found: list[str] = []
+
+    def add(candidate: str) -> None:
+        try:
+            address = ipaddress.IPv4Address(candidate.strip())
+        except ValueError:
+            return
+        if address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast:
+            return
+        if str(address) not in found:
+            found.append(str(address))
+
+    # The source address of the default route. A UDP connect sends no packets.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))
+            add(probe.getsockname()[0])
+    except OSError:
+        pass
+    # Every configured address, which also covers a classroom network with no default route.
+    if sys.platform.startswith("linux"):
+        try:
+            output = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=2, check=False).stdout
+        except (OSError, subprocess.SubprocessError):
+            output = ""
+        for token in output.split():
+            add(token)
+    return found
+
+
+def mdns_responder_running() -> bool:
+    if sys.platform == "darwin":
+        return True
+    return Path("/run/avahi-daemon/pid").exists()
+
+
+def detect_mdns_name(addresses: list[str]) -> str:
+    """Return this machine's .local name, but only if it resolves back to one of its own addresses.
+
+    Avahi renames a host that collides with another device's name, so the plain hostname
+    can point at a different machine. Checking the resolved address catches that case.
+    """
+    if not addresses or not mdns_responder_running():
+        return ""
+    host = socket.gethostname().split(".")[0].strip().lower()
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", host) or host == "localhost":
+        return ""
+    name = f"{host}.local"
+    try:
+        infos = socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return ""
+    resolved = {str(info[4][0]) for info in infos}
+    return name if resolved & set(addresses) else ""
+
+
+def base_url(host: str, port: int) -> str:
+    return f"http://{host}" if port == 80 else f"http://{host}:{port}"
 
 
 def slug_from_path(path: Path) -> str:
@@ -1295,6 +1370,179 @@ def inactivity_return_script(seconds: int, return_path: str = "/play") -> str:
 """
 
 
+NO_NETWORK_ADDRESS_TEXT = "Bitcade has no network address yet. Check that the cabinet is connected to the school network."
+
+# Keeps the cabinet's upload code and address current. The code rotates every two minutes,
+# and the cabinet may only join the network (by plugging in Ethernet) when uploads are due,
+# so the callout appears when an address shows up and hides again when it goes.
+UPLOAD_CALLOUT_SCRIPT = """
+          <script>
+          (() => {
+            const code = document.querySelector("[data-upload-code]");
+            const address = document.querySelector("[data-upload-address]");
+            const callout = document.querySelector("[data-upload-callout]");
+            if (!code || !window.fetch) return;
+            let shownAddress = null;
+            const renderAddress = (data) => {
+              const key = JSON.stringify([data.upload_url || "", data.other_urls || []]);
+              if (!address || key === shownAddress) return;
+              shownAddress = key;
+              address.replaceChildren();
+              if (!data.upload_url) {
+                address.textContent = %s;
+                return;
+              }
+              const primary = document.createElement("strong");
+              primary.textContent = data.upload_url;
+              address.append("Upload games from your device at ", primary);
+              if (Array.isArray(data.other_urls) && data.other_urls.length) {
+                const others = document.createElement("span");
+                others.className = "upload-address-others";
+                others.append("or ");
+                for (const url of data.other_urls) {
+                  const item = document.createElement("span");
+                  item.textContent = url;
+                  others.append(item);
+                }
+                address.append(" ", others);
+              }
+            };
+            const refresh = async () => {
+              try {
+                const response = await fetch("/student/code.json", { cache: "no-store" });
+                if (!response.ok) return;
+                const data = await response.json();
+                if (data.code && code.textContent !== data.code) code.textContent = data.code;
+                renderAddress(data);
+                if (callout) callout.hidden = !data.upload_url;
+              } catch (error) {
+                // Bitcade may be restarting; the next tick tries again.
+              }
+            };
+            window.setInterval(refresh, 10000);
+          })();
+          </script>
+""" % json.dumps(NO_NETWORK_ADDRESS_TEXT)
+
+
+# Sends a student upload in the background so the page can show progress, and keeps the
+# form filled in when something fails. Without JavaScript the form still posts normally.
+STUDENT_UPLOAD_SCRIPT = """
+        <script>
+        (() => {
+          const form = document.getElementById("student-upload-form");
+          const status = document.querySelector("[data-upload-status]");
+          if (!form || !status || !window.FormData || !window.XMLHttpRequest || !window.fetch) return;
+          const text = status.querySelector("[data-upload-text]");
+          const bar = status.querySelector("progress");
+          const action = status.querySelector("[data-upload-action]");
+          const button = form.querySelector("button[type='submit']");
+          let uploading = false;
+
+          const megabytes = (bytes) => (bytes / (1024 * 1024)).toFixed(1);
+          const sentence = (value) => (/[.!?]$/.test(value.trim()) ? value.trim() : `${value.trim()}.`);
+          const showStatus = (message, level, link) => {
+            status.hidden = false;
+            status.className = `upload-status notice ${level}`;
+            text.textContent = message;
+            bar.hidden = true;
+            action.replaceChildren();
+            if (link) {
+              const anchor = document.createElement("a");
+              anchor.className = "button";
+              anchor.href = link.href;
+              anchor.textContent = link.label;
+              if (link.newTab) {
+                anchor.target = "_blank";
+                anchor.rel = "noopener";
+              }
+              action.append(anchor);
+            }
+            status.scrollIntoView({ block: "nearest" });
+          };
+          const showProgress = (loaded, total) => {
+            bar.hidden = false;
+            bar.value = total ? loaded / total : 0;
+            text.textContent = `Uploading: ${Math.round((loaded / total) * 100)}% (${megabytes(loaded)} of ${megabytes(total)} MB). Keep this page open.`;
+          };
+          const unlockAgain = { href: "/student", label: "Unlock again (opens a new tab)", newTab: true };
+          const expiredMessage = "This device's upload pass has expired. Unlock again with the code on the Bitcade cabinet, then come back to this tab and submit. Your form answers are still here.";
+          const checkPass = async () => {
+            try {
+              const response = await fetch("/student/pass", { cache: "no-store", credentials: "same-origin" });
+              if (!response.ok) return null;
+              return Boolean((await response.json()).active);
+            } catch (error) {
+              return null;
+            }
+          };
+          const unreachable = "Bitcade isn't answering. Check that this device is on the same network as the Bitcade cabinet, then submit again. Your form answers are still here.";
+          const finish = () => {
+            uploading = false;
+            button.disabled = false;
+          };
+
+          window.addEventListener("beforeunload", (event) => {
+            if (!uploading) return;
+            event.preventDefault();
+            event.returnValue = "";
+          });
+
+          form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            if (uploading) return;
+            uploading = true;
+            button.disabled = true;
+            showStatus("Checking the connection to Bitcade.", "info");
+            const active = await checkPass();
+            if (active !== true) {
+              if (active === false) showStatus(expiredMessage, "error", unlockAgain);
+              else showStatus(unreachable, "error");
+              finish();
+              return;
+            }
+
+            const request = new XMLHttpRequest();
+            request.open("POST", form.action);
+            request.setRequestHeader("Accept", "application/json");
+            request.upload.addEventListener("progress", (progress) => {
+              if (progress.lengthComputable) showProgress(progress.loaded, progress.total);
+            });
+            request.upload.addEventListener("load", () => {
+              showStatus("Upload received. Bitcade is checking your package.", "info");
+            });
+            request.addEventListener("load", () => {
+              let data = null;
+              try {
+                data = JSON.parse(request.responseText);
+              } catch (error) {
+                data = null;
+              }
+              if (data && data.ok) {
+                showStatus(`${data.message} Preview it to check that it runs on Bitcade.`, "info", { href: data.preview_url, label: "Preview game" });
+                form.reset();
+              } else if (data && data.pass_active === false) {
+                showStatus(expiredMessage, "error", unlockAgain);
+              } else {
+                const problem = sentence(data && data.error ? data.error : `Bitcade could not process the upload (HTTP ${request.status})`);
+                showStatus(`${problem} Your form answers are still here; fix the package and submit again.`, "error");
+              }
+              finish();
+            });
+            request.addEventListener("error", async () => {
+              const stillActive = await checkPass();
+              if (stillActive === false) showStatus(expiredMessage, "error", unlockAgain);
+              else if (stillActive === null) showStatus(unreachable, "error");
+              else showStatus("The upload stopped before Bitcade received the whole file. Submit again to retry. Your form answers are still here.", "error");
+              finish();
+            });
+            request.send(new FormData(form));
+          });
+        })();
+        </script>
+"""
+
+
 def play_screensaver_script(config: dict[str, Any]) -> str:
     payload = {
         "enabled": bool(config.get("enabled", True)),
@@ -1352,6 +1600,43 @@ def play_screensaver_script(config: dict[str, Any]) -> str:
 """
 
 
+class RequestBody:
+    """wsgi.input limited to the request's Content-Length.
+
+    wsgiref hands the application the raw socket, where read(n) waits until n bytes arrive.
+    Asking for more than the client sent blocks until the client gives up, so every read
+    here stops at the end of the body.
+    """
+
+    def __init__(self, stream: BinaryIO | None, content_length: Any) -> None:
+        self.stream = stream
+        try:
+            self.remaining = max(0, int(content_length or 0))
+        except (TypeError, ValueError):
+            self.remaining = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if self.stream is None or self.remaining <= 0:
+            return b""
+        if size is None or size < 0 or size > self.remaining:
+            size = self.remaining
+        data = self.stream.read(size)
+        if not data:
+            self.remaining = 0
+            return b""
+        self.remaining -= len(data)
+        return data
+
+    def discard_rest(self, limit: int) -> None:
+        if self.remaining > limit:
+            return
+        try:
+            while self.read(65536):
+                pass
+        except OSError:
+            pass
+
+
 class BitcadeApp:
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         load_local_env()
@@ -1366,6 +1651,8 @@ class BitcadeApp:
         self.pnpm_bin = os.environ.get("BITCADE_PNPM_BIN", "pnpm")
         self.game_display = os.environ.get("BITCADE_GAME_DISPLAY", ":0")
         self.import_command_timeout = int(os.environ.get("BITCADE_IMPORT_COMMAND_TIMEOUT", "600"))
+        self.port = int(os.environ.get("BITCADE_PORT", "8080"))
+        self.public_url = os.environ.get("BITCADE_PUBLIC_URL", "")
         if config:
             self.data_dir = Path(config.get("BITCADE_DATA_DIR", self.data_dir)).expanduser().resolve()
             self.database = Path(config.get("BITCADE_DATABASE", self.database)).expanduser().resolve()
@@ -1378,12 +1665,23 @@ class BitcadeApp:
             self.pnpm_bin = str(config.get("BITCADE_PNPM_BIN", self.pnpm_bin))
             self.game_display = str(config.get("BITCADE_GAME_DISPLAY", self.game_display))
             self.import_command_timeout = int(config.get("BITCADE_IMPORT_COMMAND_TIMEOUT", self.import_command_timeout))
+            self.port = int(config.get("BITCADE_PORT", self.port))
+            self.public_url = str(config.get("BITCADE_PUBLIC_URL", self.public_url))
+        self.public_url = self.public_url.strip().rstrip("/")
         self.games_dir = self.data_dir / "games"
         self.uploads_dir = self.data_dir / "uploads"
         self.thumbnails_dir = self.data_dir / "thumbnails"
         self.branding_dir = self.data_dir / "branding"
         self.logs_dir = self.data_dir / "logs"
         self.running_native_games: dict[str, subprocess.Popen[bytes]] = {}
+        # The server handles requests on parallel threads; these guard the shared state.
+        self.native_games_lock = threading.Lock()
+        self.install_lock = threading.Lock()
+        self.screen_code_failures: dict[str, list[float]] = {}
+        self.screen_code_lock = threading.Lock()
+        self.network_lock = threading.Lock()
+        self.network_snapshot: dict[str, Any] | None = None
+        self.network_checked_at = 0.0
         self.ensure_runtime_dirs()
         self.init_db()
         if self.seed_samples:
@@ -1395,7 +1693,8 @@ class BitcadeApp:
 
     @contextmanager
     def connect(self):
-        conn = sqlite3.connect(self.database)
+        # Requests run on parallel threads, so wait for a briefly held write lock instead of failing.
+        conn = sqlite3.connect(self.database, timeout=15)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         try:
@@ -1819,6 +2118,14 @@ class BitcadeApp:
         return None
 
     def __call__(self, environ, start_response):
+        body = RequestBody(environ.get("wsgi.input"), environ.get("CONTENT_LENGTH"))
+        environ["wsgi.input"] = body
+        try:
+            return self.route(environ, start_response)
+        finally:
+            body.discard_rest(MAX_DISCARD_BYTES)
+
+    def route(self, environ, start_response):
         path = environ.get("PATH_INFO", "/")
         method = environ.get("REQUEST_METHOD", "GET")
         if method not in {"GET", "POST"}:
@@ -1830,7 +2137,7 @@ class BitcadeApp:
         if method == "POST":
             return self.handle_post(environ, start_response, path)
         if path == "/play":
-            return self.response(start_response, "200 OK", self.render_play())
+            return self.response(start_response, "200 OK", self.render_play(local=self.is_local_request(environ)), headers=[("Cache-Control", "no-store")])
         if path == "/leaderboards":
             query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
             return self.response(start_response, "200 OK", self.render_leaderboards(first_form_value(query, "game")))
@@ -1852,11 +2159,18 @@ class BitcadeApp:
                     first_form_value(query, "level", "info"),
                     first_form_value(query, "preview"),
                     first_form_value(query, "token"),
+                    pass_seconds_left=self.student_pass_seconds_left(environ),
                 ),
+                headers=[("Cache-Control", "no-store")],
             )
-        if path == "/student/code":
+        if path == "/student/pass":
+            seconds_left = self.student_pass_seconds_left(environ)
+            return self.json_response(start_response, "200 OK", {"active": seconds_left > 0, "seconds_left": seconds_left})
+        if path in {"/student/code", "/student/code.json"}:
             if not self.is_local_request(environ):
                 return self.response(start_response, "403 Forbidden", b"Upload code is only available on the Bitcade host display.", "text/plain; charset=utf-8")
+            if path == "/student/code.json":
+                return self.handle_local_student_code_json(start_response)
             return self.response(start_response, "200 OK", self.render_local_student_code())
         if path == "/student/guides":
             return self.response(start_response, "200 OK", self.render_upload_guides(base_path="/student/guides", back_link="/student"))
@@ -1941,6 +2255,8 @@ class BitcadeApp:
                     return auth_response
             if path == "/admin/change-password":
                 return self.handle_change_password(environ, start_response)
+            if path == "/student/unlock":
+                return self.handle_student_unlock(environ, start_response)
             if path == "/student/upload":
                 return self.handle_student_upload(environ, start_response)
             if path == "/admin/upload":
@@ -1991,6 +2307,10 @@ class BitcadeApp:
             print(f"Bitcade handled request error on {path}: {error}", file=sys.stderr, flush=True)
             if path == "/scores/submit":
                 return self.json_response(start_response, "400 Bad Request", {"ok": False, "error": str(error)})
+            if path == "/student/upload" and self.wants_json(environ):
+                return self.student_upload_error_json(environ, start_response, "400 Bad Request", str(error))
+            if path == "/student/unlock":
+                return self.redirect(start_response, f"/student?message={quote(str(error))}&level=error")
             if path == "/admin/login":
                 return self.redirect(start_response, f"/admin/login?message={quote(str(error))}&level=error")
             if path == "/admin/change-password":
@@ -2002,11 +2322,25 @@ class BitcadeApp:
             return self.redirect_admin(start_response, str(error), "error")
         except Exception as error:
             print(f"Bitcade unexpected request error on {path}: {error}", file=sys.stderr, flush=True)
+            if path == "/student/upload" and self.wants_json(environ):
+                return self.student_upload_error_json(
+                    environ,
+                    start_response,
+                    "500 Internal Server Error",
+                    "Upload failed. Check that the zip is a valid Bitcade package and try again.",
+                )
             if path == "/student/upload":
                 return self.redirect(start_response, "/student?message=Upload%20failed.%20Check%20that%20the%20zip%20is%20a%20valid%20Bitcade%20package%20and%20try%20again.&level=error")
             if path == "/admin/upload":
                 return self.redirect_admin(start_response, "Upload failed. Check that the zip is a valid Bitcade package and try again.", "error")
             return self.redirect_admin(start_response, "Request failed. Check the Bitcade logs for details.", "error")
+
+    def wants_json(self, environ) -> bool:
+        return "application/json" in str(environ.get("HTTP_ACCEPT", ""))
+
+    def student_upload_error_json(self, environ, start_response, status: str, message: str):
+        seconds_left = self.student_pass_seconds_left(environ)
+        return self.json_response(start_response, status, {"ok": False, "error": message, "pass_active": seconds_left > 0})
 
     def parse_urlencoded(self, environ) -> dict[str, list[str]]:
         length = int(environ.get("CONTENT_LENGTH") or 0)
@@ -2036,13 +2370,111 @@ class BitcadeApp:
 
     def is_local_request(self, environ) -> bool:
         remote = str(environ.get("REMOTE_ADDR", "")).strip()
-        return remote in {"127.0.0.1", "::1", "localhost"}
+        return remote in {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
 
     def require_screen_code(self, submitted: str) -> None:
         submitted = submitted.strip()
         valid_codes = {self.current_screen_code(), self.current_screen_code(-1)}
         if submitted not in valid_codes:
             raise ValueError("The screen code is missing or expired.")
+
+    def check_screen_code(self, submitted: str, remote: str) -> None:
+        """Validate a code typed on a student device, locking out a device that keeps guessing."""
+        now = time()
+        with self.screen_code_lock:
+            recent = [moment for moment in self.screen_code_failures.get(remote, []) if now - moment < SCREEN_CODE_FAILURE_WINDOW_SECONDS]
+            if recent:
+                self.screen_code_failures[remote] = recent
+            else:
+                self.screen_code_failures.pop(remote, None)
+            if len(recent) >= SCREEN_CODE_FAILURE_LIMIT:
+                raise ValueError("Too many wrong codes from this device. Wait a few minutes, then try again.")
+        try:
+            self.require_screen_code(submitted)
+        except ValueError:
+            with self.screen_code_lock:
+                self.screen_code_failures.setdefault(remote, []).append(now)
+            raise ValueError("That code didn't match. Check the code on the Bitcade cabinet screen; it changes every two minutes.") from None
+        with self.screen_code_lock:
+            self.screen_code_failures.pop(remote, None)
+
+    def student_pass_signature(self, nonce: str, expires: int) -> str:
+        return hmac.new(self.secret_key.encode("utf-8"), f"student-pass|{nonce}|{expires}".encode("utf-8"), sha256).hexdigest()
+
+    def make_student_pass_cookie(self) -> str:
+        expires = int(time()) + STUDENT_PASS_SECONDS
+        nonce = token_urlsafe(9)
+        cookie = SimpleCookie()
+        cookie[STUDENT_PASS_COOKIE] = f"{nonce}|{expires}|{self.student_pass_signature(nonce, expires)}"
+        cookie[STUDENT_PASS_COOKIE]["path"] = "/student"
+        cookie[STUDENT_PASS_COOKIE]["httponly"] = True
+        cookie[STUDENT_PASS_COOKIE]["samesite"] = "Lax"
+        cookie[STUDENT_PASS_COOKIE]["max-age"] = str(STUDENT_PASS_SECONDS)
+        return cookie.output(header="").strip()
+
+    def student_pass_seconds_left(self, environ) -> int:
+        """Seconds left on this device's upload pass, or 0 when it has no valid pass."""
+        cookie_header = environ.get("HTTP_COOKIE", "")
+        if not cookie_header:
+            return 0
+        try:
+            morsel = SimpleCookie(cookie_header).get(STUDENT_PASS_COOKIE)
+        except Exception:
+            return 0
+        if morsel is None:
+            return 0
+        try:
+            nonce, expires_text, signature = morsel.value.split("|", 2)
+            expires = int(expires_text)
+        except ValueError:
+            return 0
+        if not hmac.compare_digest(signature, self.student_pass_signature(nonce, expires)):
+            return 0
+        return max(0, expires - int(time()))
+
+    def handle_student_unlock(self, environ, start_response):
+        form = self.parse_urlencoded(environ)
+        self.check_screen_code(first_form_value(form, "screen_code"), str(environ.get("REMOTE_ADDR", "")))
+        minutes = STUDENT_PASS_SECONDS // 60
+        return self.redirect(
+            start_response,
+            f"/student?message={quote(f'Uploads unlocked on this device for {minutes} minutes.')}&level=info",
+            [("Set-Cookie", self.make_student_pass_cookie())],
+        )
+
+    def network_access(self) -> dict[str, Any]:
+        """Where student devices can reach Bitcade. Cached briefly because the kiosk polls it."""
+        with self.network_lock:
+            if self.network_snapshot is not None and time() - self.network_checked_at < NETWORK_INFO_TTL_SECONDS:
+                return self.network_snapshot
+        addresses = self.detect_network_addresses()
+        mdns_name = detect_mdns_name(addresses)
+        urls: list[str] = []
+        if self.public_url:
+            urls.append(self.public_url)
+        if mdns_name:
+            urls.append(base_url(mdns_name, self.port))
+        urls.extend(base_url(address, self.port) for address in addresses)
+        urls = list(dict.fromkeys(urls))
+        snapshot = {"addresses": addresses, "mdns_name": mdns_name, "base_urls": urls}
+        with self.network_lock:
+            self.network_snapshot = snapshot
+            self.network_checked_at = time()
+        return snapshot
+
+    def detect_network_addresses(self) -> list[str]:
+        return detect_lan_ipv4_addresses()
+
+    def student_upload_urls(self) -> list[str]:
+        return [f"{url}/student" for url in self.network_access()["base_urls"]]
+
+    def handle_local_student_code_json(self, start_response):
+        urls = self.student_upload_urls()
+        return self.json_response(
+            start_response,
+            "200 OK",
+            {"code": self.current_screen_code(), "upload_url": urls[0] if urls else "", "other_urls": urls[1:]},
+        )
 
     def student_preview_token(self, game_id: str, uploaded_at: str) -> str:
         digest = hmac.new(
@@ -2090,15 +2522,29 @@ class BitcadeApp:
         return self.redirect_admin(start_response, f"Uploaded {game_id} for teacher approval.")
 
     def handle_student_upload(self, environ, start_response):
-        game_id = self.receive_uploaded_package(environ, require_code=True)
+        # A device with an upload pass skips the code; otherwise the form must carry a valid code.
+        has_pass = self.student_pass_seconds_left(environ) > 0
+        game_id = self.receive_uploaded_package(environ, student=True, require_code=not has_pass)
         with self.connect() as conn:
             game = conn.execute("SELECT uploaded_at FROM games WHERE id = ?", (game_id,)).fetchone()
         if game is None:
             raise ValueError("Uploaded game was not saved.")
         preview_token = self.student_preview_token(game_id, str(game["uploaded_at"]))
+        message = f"Submitted {game_id} for teacher approval."
+        if self.wants_json(environ):
+            return self.json_response(
+                start_response,
+                "200 OK",
+                {
+                    "ok": True,
+                    "message": message,
+                    "game_id": game_id,
+                    "preview_url": f"/student/games/{quote(game_id)}/preview?token={quote(preview_token)}",
+                },
+            )
         return self.redirect(
             start_response,
-            f"/student?message={quote(f'Submitted {game_id} for teacher approval.')}&level=info&preview={quote(game_id)}&token={quote(preview_token)}",
+            f"/student?message={quote(message)}&level=info&preview={quote(game_id)}&token={quote(preview_token)}",
         )
 
     def handle_score_submit(self, environ, start_response):
@@ -2175,23 +2621,41 @@ class BitcadeApp:
                 },
             )
 
-    def receive_uploaded_package(self, environ, *, require_code: bool = False) -> str:
+    def receive_uploaded_package(self, environ, *, student: bool = False, require_code: bool = False) -> str:
         content_length = int(environ.get("CONTENT_LENGTH") or 0)
         if content_length <= 0:
             raise ValueError("Choose a zip package to upload.")
         if content_length > self.max_upload_bytes:
             raise ValueError(f"Upload exceeds the {self.max_upload_bytes // (1024 * 1024)} MB limit.")
         field_validator = None
+        before_file = None
         if require_code:
-            def field_validator(name: str, value: str) -> None:
-                if name == "screen_code":
-                    self.require_screen_code(value)
+            remote = str(environ.get("REMOTE_ADDR", ""))
+            code_checked = False
 
-        fields, files = self.parse_upload_multipart(environ, field_validator=field_validator)
-        student_form = None
-        if require_code:
-            self.require_screen_code(fields.get("screen_code", ""))
-            student_form = fields
+            def field_validator(name: str, value: str) -> None:
+                nonlocal code_checked
+                if name == "screen_code":
+                    self.check_screen_code(value, remote)
+                    code_checked = True
+
+            # Refuse to store any file bytes until the code has been checked.
+            def before_file(name: str) -> None:
+                if not code_checked:
+                    raise ValueError(PASS_EXPIRED_MESSAGE)
+
+        fields, files = self.parse_upload_multipart(environ, field_validator=field_validator, before_file=before_file)
+        try:
+            if require_code and "screen_code" not in fields:
+                raise ValueError(PASS_EXPIRED_MESSAGE)
+            return self.install_received_package(files, student_form=fields if student else None)
+        finally:
+            # Each upload spools to a temp file of up to the upload limit; free the disk now.
+            for received in files.values():
+                if received.get("file") is not None:
+                    received["file"].close()
+
+    def install_received_package(self, files: dict[str, dict[str, Any]], *, student_form: dict[str, str] | None) -> str:
         upload = files.get("package")
         if upload is None or not upload.get("filename"):
             raise ValueError("Choose a zip package to upload.")
@@ -2208,7 +2672,7 @@ class BitcadeApp:
         game_id = self.install_uploaded_package(package_file, filename, self.read_optional_upload(files.get("thumbnail")), student_form=student_form)
         return game_id
 
-    def parse_upload_multipart(self, environ, field_validator=None) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    def parse_upload_multipart(self, environ, field_validator=None, before_file=None) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
         content_type = environ.get("CONTENT_TYPE", "")
         match = re.search(r'boundary="?([^";]+)"?', content_type)
         if not content_type.lower().startswith("multipart/form-data") or not match:
@@ -2302,6 +2766,8 @@ class BitcadeApp:
             name = name_match.group(1)
             filename_match = re.search(r'filename="([^"]*)"', disposition)
             if filename_match:
+                if before_file is not None:
+                    before_file(name)
                 file_obj = tempfile.TemporaryFile("w+b")
                 boundary_line = read_part(file_obj)
                 file_obj.seek(0)
@@ -2450,14 +2916,16 @@ class BitcadeApp:
                 raise ValueError("Package is missing bitcade.json and does not look like a supported importer format.")
             validate_package_files_for_platform(extracted_dir, metadata)
             self.prune_import_excluded_dirs(extracted_dir)
-            game_id = self.available_game_id(slugify(str(metadata["title"])))
-            install_dir = self.games_dir / game_id
-            shutil.move(str(extracted_dir), install_dir)
-            thumbnail_path = self.install_package_thumbnail(game_id, install_dir)
-            if thumbnail_upload is not None and thumbnail_upload.get("filename"):
-                thumbnail_path = self.save_thumbnail_upload(game_id, thumbnail_upload)
-            with self.connect() as conn:
-                self.add_game_record(conn, game_id, metadata, install_dir, status="pending", thumbnail_path=thumbnail_path)
+            # Two students can upload same-titled games at once; claim the id, folder and record together.
+            with self.install_lock:
+                game_id = self.available_game_id(slugify(str(metadata["title"])))
+                install_dir = self.games_dir / game_id
+                shutil.move(str(extracted_dir), install_dir)
+                thumbnail_path = self.install_package_thumbnail(game_id, install_dir)
+                if thumbnail_upload is not None and thumbnail_upload.get("filename"):
+                    thumbnail_path = self.save_thumbnail_upload(game_id, thumbnail_upload)
+                with self.connect() as conn:
+                    self.add_game_record(conn, game_id, metadata, install_dir, status="pending", thumbnail_path=thumbnail_path)
         return game_id
 
     def extract_and_validate_zip(self, zip_path: Path, temp_dir: Path, upload_stem: str, *, allow_generated_metadata: bool = False) -> Path:
@@ -3260,7 +3728,8 @@ class BitcadeApp:
             if game is None:
                 raise ValueError("Game not found.")
 
-            running = self.running_native_games.pop(safe_game_id, None)
+            with self.native_games_lock:
+                running = self.running_native_games.pop(safe_game_id, None)
             if running is not None and running.poll() is None:
                 running.terminate()
                 try:
@@ -3927,7 +4396,7 @@ class BitcadeApp:
         """
         return self.html_page("Leaderboards", body)
 
-    def render_play(self) -> bytes:
+    def render_play(self, *, local: bool = False) -> bytes:
         with self.connect() as conn:
             games = self.rows_to_games(conn.execute("SELECT * FROM games WHERE status = 'approved' ORDER BY title COLLATE NOCASE").fetchall())
         cards = []
@@ -3959,6 +4428,7 @@ class BitcadeApp:
           <p class="eyebrow">{install_name}</p>
           <h1>{tagline}</h1>
           <p>{welcome_text}</p>
+          {upload_callout}
         </section>
         <section class="grid" aria-label="Approved games">{cards}</section>
         </div>
@@ -3968,21 +4438,46 @@ class BitcadeApp:
             install_name=html.escape(str(branding.get("install_name") or "Bitcade")),
             tagline=html.escape(str(branding.get("tagline") or "Choose a local game")),
             welcome_text=html.escape(str(branding.get("welcome_text") or "")),
+            # The code proves a student is in the room, so only the cabinet's own display gets it.
+            upload_callout=self.render_upload_callout(branding) if local and branding.get("show_student_upload", True) else "",
             cards="".join(cards) or '<p class="empty">No approved games yet.</p>',
             screensaver=self.render_play_screensaver(branding),
         )
         return self.html_page("Play", body, body_class="play-page")
 
+    def render_upload_address(self) -> str:
+        urls = self.student_upload_urls()
+        if not urls:
+            return f'<p class="upload-address" data-upload-address>{html.escape(NO_NETWORK_ADDRESS_TEXT)}</p>'
+        others = ""
+        if len(urls) > 1:
+            others = ' <span class="upload-address-others">or ' + "".join(f"<span>{html.escape(url)}</span>" for url in urls[1:]) + "</span>"
+        return f'<p class="upload-address" data-upload-address>Upload games from your device at <strong>{html.escape(urls[0])}</strong>{others}</p>'
+
+    def render_upload_callout(self, branding: dict[str, Any]) -> str:
+        upload_label = html.escape(str(branding.get("student_upload_label") or "Student upload code"))
+        # An offline cabinet is the normal state between upload sessions, so show nothing until it has an address.
+        hidden = "" if self.student_upload_urls() else " hidden"
+        return f"""
+          <div class="upload-callout" data-upload-callout aria-live="polite"{hidden}>
+            <p class="screen-code">{upload_label} <strong data-upload-code>{self.current_screen_code()}</strong></p>
+            {self.render_upload_address()}
+          </div>
+          {UPLOAD_CALLOUT_SCRIPT}
+        """
+
     def render_local_student_code(self) -> bytes:
         branding = self.branding()
         upload_label = html.escape(str(branding.get("student_upload_label") or "Student upload code"))
         code = self.current_screen_code()
+        minutes = STUDENT_PASS_SECONDS // 60
         body = f"""
         <section class="hero compact">
           <p class="eyebrow">Local host only</p>
           <h1>{upload_label}</h1>
-          <p>Share this one-time code with the student device that is uploading.</p>
-          <p class="screen-code"><strong>{code}</strong><a class="button secondary small" href="/student/code">Refresh</a></p>
+          <p>Students open the address below on their own device and enter this code. The code unlocks that device for {minutes} minutes, so a student can fix problems and upload again without coming back to the cabinet.</p>
+          <p class="screen-code"><strong data-upload-code>{code}</strong><a class="button secondary small" href="/student/code">Refresh</a></p>
+          {self.render_upload_address()}
           <p>This page is only available from the Bitcade machine itself and refreshes automatically.</p>
         </section>
         <div class="form-actions">
@@ -4124,46 +4619,47 @@ class BitcadeApp:
 
     def launch_native_python_game(self, start_response, game: dict[str, Any], return_path: str, preview: bool = False, play_session_id: int | None = None):
         game_id = str(game["id"])
-        existing = self.running_native_games.get(game_id)
-        if existing is not None and existing.poll() is None:
-            status_text = "Already running"
-        else:
-            self.running_native_games.pop(game_id, None)
-            game_dir = self.games_dir / game_id
-            entry_path = game_dir / safe_package_path(str(game["entry_path"]))
-            log_path = self.logs_dir / f"{game_id}.log"
-            env = os.environ.copy()
-            env.setdefault("DISPLAY", self.game_display)
-            env.setdefault("SDL_VIDEO_CENTERED", "1")
-            env.setdefault("PYTHONUNBUFFERED", "1")
-            try:
-                process = subprocess.Popen(
-                    [self.python_game_bin, str(entry_path)],
-                    cwd=game_dir,
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    close_fds=True,
-                )
-                threading.Thread(
-                    target=self.capture_native_output,
-                    args=(game_id, process, log_path, play_session_id),
-                    daemon=True,
-                ).start()
-            except OSError as error:
-                body = f"""
-                <section class="native-launch">
-                  <p class="eyebrow">Launch failed</p>
-                  <h1>{html.escape(game['title'])}</h1>
-                  <p>{html.escape(str(error))}</p>
-                  <a class="button" href="{html.escape(return_path)}" data-nav-start>Return</a>
-                </section>
-                """
-                return self.response(start_response, "500 Internal Server Error", self.html_page("Python Launch Failed", body, body_class="game-page native-page", show_chrome=False))
-            self.running_native_games[game_id] = process
-            status_text = "Launching"
+        with self.native_games_lock:
+            existing = self.running_native_games.get(game_id)
+            if existing is not None and existing.poll() is None:
+                status_text = "Already running"
+            else:
+                self.running_native_games.pop(game_id, None)
+                game_dir = self.games_dir / game_id
+                entry_path = game_dir / safe_package_path(str(game["entry_path"]))
+                log_path = self.logs_dir / f"{game_id}.log"
+                env = os.environ.copy()
+                env.setdefault("DISPLAY", self.game_display)
+                env.setdefault("SDL_VIDEO_CENTERED", "1")
+                env.setdefault("PYTHONUNBUFFERED", "1")
+                try:
+                    process = subprocess.Popen(
+                        [self.python_game_bin, str(entry_path)],
+                        cwd=game_dir,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                        close_fds=True,
+                    )
+                    threading.Thread(
+                        target=self.capture_native_output,
+                        args=(game_id, process, log_path, play_session_id),
+                        daemon=True,
+                    ).start()
+                except OSError as error:
+                    body = f"""
+                    <section class="native-launch">
+                      <p class="eyebrow">Launch failed</p>
+                      <h1>{html.escape(game['title'])}</h1>
+                      <p>{html.escape(str(error))}</p>
+                      <a class="button" href="{html.escape(return_path)}" data-nav-start>Return</a>
+                    </section>
+                    """
+                    return self.response(start_response, "500 Internal Server Error", self.html_page("Python Launch Failed", body, body_class="game-page native-page", show_chrome=False))
+                self.running_native_games[game_id] = process
+                status_text = "Launching"
         body = f"""
         <section class="native-launch">
           <p class="eyebrow">{'Admin preview' if preview else 'Now playing'}</p>
@@ -4422,7 +4918,15 @@ class BitcadeApp:
           </div>
         """
 
-    def render_student_upload(self, message: str = "", level: str = "info", preview_game_id: str = "", preview_token: str = "") -> bytes:
+    def render_student_upload(
+        self,
+        message: str = "",
+        level: str = "info",
+        preview_game_id: str = "",
+        preview_token: str = "",
+        *,
+        pass_seconds_left: int = 0,
+    ) -> bytes:
         alert = f'<p class="notice {html.escape(level)}">{html.escape(message)}</p>' if message else ""
         preview = ""
         if preview_game_id and preview_token:
@@ -4440,26 +4944,63 @@ class BitcadeApp:
         </section>
         {alert}
         {preview}
+        {self.render_student_upload_panel(pass_seconds_left) if pass_seconds_left > 0 else self.render_student_unlock_panel()}
         {self.render_install_profile_panel(compact=True)}
         {self.render_submission_checklist()}
+        """
+        return self.html_page("Student Upload", body)
+
+    def render_student_unlock_panel(self) -> str:
+        minutes = STUDENT_PASS_SECONDS // 60
+        return f"""
+        <section class="panel">
+          <h2>Unlock uploads on this device</h2>
+          <p>Find the upload code on the Bitcade cabinet's play screen and enter it here. The code unlocks this device for {minutes} minutes, so you can fix problems and upload again without going back to the cabinet.</p>
+          <form class="edit-form" action="/student/unlock" method="post">
+            <div class="field-row">
+              <label>Upload code <input name="screen_code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="off" required></label>
+            </div>
+            <button class="button" type="submit">Unlock uploads</button>
+          </form>
+          <p>Reference guides: <a href="/student/guides/p5js">p5.js</a> · <a href="/student/guides/scratch">Scratch</a> · <a href="/student/guides">All student formats</a></p>
+        </section>
+        """
+
+    def render_student_upload_panel(self, pass_seconds_left: int) -> str:
+        minutes_left = max(1, -(-pass_seconds_left // 60))
+        minute_word = "minute" if minutes_left == 1 else "minutes"
+        return f"""
         <section class="panel">
           <h2>Upload package</h2>
-          <p>Enter the upload code shown on the Bitcade host display, then choose your `.zip` package.</p>
-          <p>On the Bitcade machine, open <a href="/student/code"><code>/student/code</code></a> to display the current upload code.</p>
-          <form class="edit-form" action="/student/upload" method="post" enctype="multipart/form-data">
-            <div class="field-row">
-              <label>Upload code <input name="screen_code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" required></label>
-              <label>Zip package <input type="file" name="package" accept=".zip" required></label>
-            </div>
+          <p class="pass-status">Uploads are unlocked on this device for about {minutes_left} more {minute_word}.</p>
+          <form id="student-upload-form" class="edit-form" action="/student/upload" method="post" enctype="multipart/form-data">
+            <label>Zip package <input type="file" name="package" accept=".zip" required></label>
             <label>Thumbnail <input type="file" name="thumbnail" accept="image/png,image/jpeg,image/gif,image/webp"></label>
             <p>Bitcade detects the package format after upload and writes it into the generated <code>bitcade.json</code>.</p>
             {self.render_student_metadata_fields()}
             <button class="button" type="submit">Build JSON and submit</button>
           </form>
+          <div class="upload-status notice" data-upload-status hidden>
+            <p data-upload-text></p>
+            <progress max="1" value="0" hidden></progress>
+            <div data-upload-action></div>
+          </div>
           <p>Reference guides: <a href="/student/guides/p5js">p5.js</a> · <a href="/student/guides/scratch">Scratch</a> · <a href="/student/guides">All student formats</a></p>
         </section>
+        {STUDENT_UPLOAD_SCRIPT}
         """
-        return self.html_page("Student Upload", body)
+
+    def render_network_access_panel(self) -> str:
+        minutes = STUDENT_PASS_SECONDS // 60
+        banner = "shown on the cabinet's play screen" if self.branding().get("show_student_upload", True) else "on the cabinet's <code>/student/code</code> page (the play-screen banner is off in Branding)"
+        return f"""
+        <section class="panel">
+          <h2>Student network access</h2>
+          {self.render_upload_address()}
+          <p>Students enter the code {banner}. One code unlocks their device for {minutes} minutes.</p>
+          <p>If a student device can't open these addresses, it is usually on a different network from the cabinet. Guest and student Wi-Fi networks often block devices from reaching each other. See the Network access section of the install guide.</p>
+        </section>
+        """
 
     def download_upload_template(self, start_response, guide_id: str):
         guide = FORMAT_GUIDES.get(guide_id)
@@ -4516,6 +5057,7 @@ class BitcadeApp:
           </form>
           <p>Admin uploads are protected by login. Student uploads use the short code shown on the Bitcade play screen.</p>
         </section>
+        {self.render_network_access_panel()}
         {self.render_install_profile_panel(compact=True)}
         <form id="bulk-delete-form" action="/admin/games/delete-selected" method="post" onsubmit="return confirm('Delete selected games and their local files?');"></form>
         <div class="bulk-actions">
@@ -4970,6 +5512,7 @@ class BitcadeApp:
             "tagline": first_form_value(form, "tagline", str(current.get("tagline", "Choose a local game"))).strip() or "Choose a local game",
             "welcome_text": first_form_value(form, "welcome_text", str(current.get("welcome_text", ""))).strip(),
             "student_upload_label": first_form_value(form, "student_upload_label", str(current.get("student_upload_label", "Student upload code"))).strip() or "Student upload code",
+            "show_student_upload": bool_from_form(form, "show_student_upload") if "show_student_upload" in form else bool(current.get("show_student_upload", True)),
             "logo_path": str(current.get("logo_path", "")),
             "mark_path": str(current.get("mark_path", "")),
             "layout": layout,
@@ -5039,6 +5582,7 @@ class BitcadeApp:
           <label>Home page headline <input name="tagline" value="{html.escape(str(branding.get('tagline', 'Choose a local game')))}" required></label>
           <label>Welcome text <textarea name="welcome_text" required>{html.escape(str(branding.get('welcome_text', '')))}</textarea></label>
           <label>Upload code label <input name="student_upload_label" value="{html.escape(str(branding.get('student_upload_label', 'Student upload code')))}" required></label>
+          <label><input type="hidden" name="show_student_upload" value="0"><input type="checkbox" name="show_student_upload" value="1" {"checked" if branding.get("show_student_upload", True) else ""}> Show the student upload address and code on the cabinet's play screen</label>
           <h2>Logos</h2>
           <div class="field-row logo-fields">
             <div class="asset-preview">{logo_preview}</div>
@@ -5477,6 +6021,28 @@ class BitcadeApp:
         return self.response(start_response, "200 OK", resolved.read_bytes(), content_type)
 
 
+class BitcadeRequestHandler(WSGIRequestHandler):
+    # Close a connection that sends nothing for this long. Without it, an idle browser
+    # preconnect or a laptop that sleeps mid-upload holds its connection open forever.
+    timeout = REQUEST_SOCKET_TIMEOUT_SECONDS
+
+
+class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
+    """Serve each connection on its own thread so one slow student upload cannot stall the kiosk."""
+
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        # A client that idles out or drops off the Wi-Fi is routine on a classroom network.
+        if isinstance(sys.exc_info()[1], (TimeoutError, ConnectionError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def make_bitcade_server(host: str, port: int, app: BitcadeApp) -> ThreadingWSGIServer:
+    return make_server(host, port, app, server_class=ThreadingWSGIServer, handler_class=BitcadeRequestHandler)
+
+
 def create_app(test_config: dict[str, Any] | None = None) -> BitcadeApp:
     return BitcadeApp(test_config)
 
@@ -5484,9 +6050,10 @@ def create_app(test_config: dict[str, Any] | None = None) -> BitcadeApp:
 def main() -> None:
     app = create_app()
     host = os.environ.get("BITCADE_HOST", "0.0.0.0")
-    port = int(os.environ.get("BITCADE_PORT", "8080"))
-    with make_server(host, port, app) as server:
-        print(f"Bitcade serving http://{host}:{port}/play")
+    with make_bitcade_server(host, app.port, app) as server:
+        print(f"Bitcade serving http://{host}:{app.port}/play", flush=True)
+        for url in app.student_upload_urls():
+            print(f"Student upload: {url}", flush=True)
         server.serve_forever()
 
 

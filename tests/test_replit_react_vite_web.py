@@ -366,7 +366,7 @@ class ReplitReactViteWebTests(unittest.TestCase):
         self.assertEqual(metadata["controls"]["player1"]["a"], "ArrowUp")
 
     def test_student_metadata_fields_are_optional_in_form(self) -> None:
-        rendered = self.app.render_student_upload().decode("utf-8")
+        rendered = self.app.render_student_upload(pass_seconds_left=600).decode("utf-8")
 
         self.assertIn('name="title" placeholder="Uses package name if blank"', rendered)
         self.assertIn('<option value="ArrowUp" selected>ArrowUp</option>', rendered)

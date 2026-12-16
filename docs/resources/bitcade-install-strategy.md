@@ -71,6 +71,82 @@ systemctl status bitcade-kiosk.service
 journalctl -u bitcade-kiosk.service -f
 ```
 
+## Network access for student uploads
+
+Students upload from their own laptops or Chromebooks, so those devices have to reach
+the cabinet over the school network.
+
+### How students find the cabinet
+
+The cabinet's play screen shows the student upload address and a short upload code
+while the cabinet is on a network. A cabinet that normally runs offline can be
+plugged into Ethernet for an upload session: the address and code appear on the
+play screen within about a minute and disappear again when the cable comes out.
+The code is drawn only on the cabinet's own display; other devices that open `/play`
+don't receive it. A student opens the address, enters the code once, and that device
+can upload for 60 minutes. Failed uploads keep the form filled in, so the student can
+fix the package and submit again without going back to the cabinet.
+
+The address list on the play screen and the admin page comes from, in order:
+
+1. `BITCADE_PUBLIC_URL`, if set in `/etc/bitcade/bitcade.env`.
+2. The cabinet's `.local` name, such as `http://bitcade.local:8080`, when avahi is
+   running and the name resolves back to the cabinet. If another device on the
+   network already claimed the name, avahi renames the cabinet and Bitcade leaves
+   the stale name off rather than send students to the wrong machine.
+3. The cabinet's numeric IPv4 addresses, which always work but change when the
+   school's DHCP server hands out a new address.
+
+The service also prints these addresses to the log at startup:
+
+```bash
+journalctl -u bitcade.service | grep "Student upload"
+```
+
+To hide the address and code from the play screen, turn off **Show the student
+upload address and code on the cabinet's play screen** under Admin, Branding. The
+code is still available on the cabinet at `/student/code`.
+
+### What the installer changes
+
+- Installs and enables `avahi-daemon` and `libnss-mdns`, which publish the
+  `.local` name.
+- Leaves Wi-Fi power saving alone by default; it doesn't matter for a cabinet
+  that joins the network over Ethernet. If a cabinet serves student uploads over
+  Wi-Fi, pass `--disable-wifi-power-save`. Raspberry Pi Wi-Fi parks its radio
+  between packets by default, which can make connections from student devices
+  stall or time out. The option applies the change immediately with `iw` and
+  writes `/etc/NetworkManager/conf.d/bitcade-wifi-powersave.conf` so it survives
+  reconnects and reboots. Installs without NetworkManager (Raspberry Pi OS
+  Bullseye and older) lose the setting at reboot.
+- With `--hostname NAME`, renames the machine, updates the `127.0.1.1` line in
+  `/etc/hosts`, and, when cloud-init is present, sets `preserve_hostname: true` so
+  the first-boot hostname isn't restored on the next reboot.
+
+### Server behavior
+
+Bitcade serves each connection on its own thread and drops a connection that
+sends nothing for 60 seconds. One slow upload or a laptop that sleeps mid-upload
+no longer freezes the kiosk menu or other students' uploads.
+
+### If a student device can't reach the cabinet
+
+Work through these in order:
+
+1. **Same network.** The device and the cabinet must be on networks that can reach
+   each other. Guest and student Wi-Fi networks often use client isolation, which
+   blocks devices from reaching each other even on the same access point. Ask IT
+   which network the cabinet should join, or to allow the cabinet's address and
+   port from the student network.
+2. **Numeric address.** If the `.local` name doesn't load but the numeric address
+   does, the network is blocking mDNS (common across VLANs or access points). Use
+   the numeric address.
+3. **Stable address.** Ask IT for a DHCP reservation for the cabinet's MAC address
+   so the numeric address stops changing, then set `BITCADE_PUBLIC_URL` to it and
+   restart `bitcade.service`.
+4. **Service running.** On the cabinet, `curl http://localhost:8080/healthz`
+   should return `{"ok": true, ...}`.
+
 ## Kiosk launch
 
 `scripts/launch-kiosk.sh` opens Chromium at `http://localhost:8080/play` in kiosk mode. It searches for `chromium-browser`, `chromium`, then `x-www-browser`, or you can set `CHROMIUM_BIN`. It uses `xrandr` to switch the connected monitor to its preferred/native mode before Chromium starts, starts `matchbox-window-manager`, then passes that size to Chromium in Chromium's required `width,height` form. Run the installer with `BITCADE_KIOSK_XRANDR_MODE=largest` to force the largest advertised mode, or `BITCADE_KIOSK_WINDOW_SIZE=1920x1080` to store a fixed service override. Set `CHROMIUM_WINDOW_SIZE=1920x1080` when launching manually. It disables X screen blanking when `xset` is available, hides the pointer when `unclutter` is available, and uses a dedicated Chromium profile when `CHROMIUM_USER_DATA_DIR` is set.

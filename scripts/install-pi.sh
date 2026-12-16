@@ -13,6 +13,8 @@ INSTALL_KIOSK="${BITCADE_INSTALL_KIOSK:-0}"
 START_KIOSK_NOW="${BITCADE_START_KIOSK:-0}"
 KIOSK_WINDOW_SIZE="${BITCADE_KIOSK_WINDOW_SIZE:-}"
 KIOSK_XRANDR_MODE="${BITCADE_KIOSK_XRANDR_MODE:-preferred}"
+SET_HOSTNAME="${BITCADE_HOSTNAME:-}"
+WIFI_POWER_SAVE="${BITCADE_WIFI_POWER_SAVE:-keep}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SUDO=""
 
@@ -22,15 +24,20 @@ fi
 
 usage() {
   cat <<USAGE
-Usage: scripts/install-pi.sh [--with-kiosk]
+Usage: scripts/install-pi.sh [--with-kiosk] [--hostname NAME] [--disable-wifi-power-save]
 
 Options:
-  --with-kiosk  Also install a tty1 kiosk service for Raspberry Pi OS Lite/headless installs with a connected monitor and keyboard.
+  --with-kiosk            Also install a tty1 kiosk service for Raspberry Pi OS Lite/headless installs with a connected monitor and keyboard.
+  --hostname NAME         Rename this machine so student devices can reach it at http://NAME.local:8080/student.
+  --disable-wifi-power-save
+                          Turn off Wi-Fi power saving, for a cabinet that serves student uploads over Wi-Fi.
+                          Power saving can make it slow or unreachable from student devices. Not needed on Ethernet.
 
 Environment overrides:
   BITCADE_APP_ROOT, BITCADE_VENV_DIR, BITCADE_DATA_DIR, BITCADE_ENV_DIR,
   BITCADE_ENV_FILE, BITCADE_USER, BITCADE_INSTALL_KIOSK, BITCADE_START_KIOSK,
-  BITCADE_KIOSK_WINDOW_SIZE, BITCADE_KIOSK_XRANDR_MODE
+  BITCADE_KIOSK_WINDOW_SIZE, BITCADE_KIOSK_XRANDR_MODE, BITCADE_HOSTNAME,
+  BITCADE_WIFI_POWER_SAVE (keep or off; default keep)
 USAGE
 }
 
@@ -38,6 +45,22 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --with-kiosk)
       INSTALL_KIOSK="1"
+      shift
+      ;;
+    --hostname)
+      if [[ $# -lt 2 ]]; then
+        echo "--hostname needs a name, such as --hostname bitcade" >&2
+        exit 2
+      fi
+      SET_HOSTNAME="$2"
+      shift 2
+      ;;
+    --hostname=*)
+      SET_HOSTNAME="${1#*=}"
+      shift
+      ;;
+    --disable-wifi-power-save)
+      WIFI_POWER_SAVE="off"
       shift
       ;;
     --help|-h)
@@ -51,6 +74,16 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "${SET_HOSTNAME}" && ! "${SET_HOSTNAME}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+  echo "Hostname '${SET_HOSTNAME}' is not valid. Use lowercase letters, numbers, and dashes, such as bitcade." >&2
+  exit 2
+fi
+
+if [[ "${WIFI_POWER_SAVE}" != "off" && "${WIFI_POWER_SAVE}" != "keep" ]]; then
+  echo "BITCADE_WIFI_POWER_SAVE must be keep or off." >&2
+  exit 2
+fi
 
 run_as_root() {
   ${SUDO} "$@"
@@ -96,6 +129,78 @@ preflight_kiosk() {
   fi
 }
 
+# Student devices find the cabinet at NAME.local through mDNS. Raspberry Pi OS ships
+# avahi-daemon, but a trimmed or older image may have it disabled.
+enable_mdns() {
+  if [[ -n "$(systemctl list-unit-files --no-legend avahi-daemon.service 2>/dev/null)" ]]; then
+    run_as_root systemctl enable --now avahi-daemon.service || echo "Warning: could not start avahi-daemon; students will need the numeric address." >&2
+  fi
+}
+
+configure_hostname() {
+  local name="$1"
+  if [[ "$(hostname)" == "${name}" ]]; then
+    return 0
+  fi
+  # Map the new name in /etc/hosts first, so sudo can still resolve this machine afterwards.
+  if grep -qE '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
+    run_as_root sed -i -E "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1\t${name}/" /etc/hosts
+  else
+    printf '127.0.1.1\t%s\n' "${name}" | run_as_root tee -a /etc/hosts >/dev/null
+  fi
+  if [[ -d /etc/cloud/cloud.cfg.d ]]; then
+    # Keep cloud-init from restoring the first-boot hostname on the next reboot.
+    printf 'preserve_hostname: true\n' | run_as_root tee /etc/cloud/cloud.cfg.d/99-bitcade-hostname.cfg >/dev/null
+  fi
+  run_as_root hostnamectl set-hostname "${name}"
+  run_as_root systemctl restart avahi-daemon.service >/dev/null 2>&1 || true
+}
+
+# Wi-Fi power saving parks the radio between packets. Outgoing traffic barely notices,
+# but incoming connections from student devices stall or time out.
+disable_wifi_power_save() {
+  local wireless iface found=0
+  if command -v apt-get >/dev/null 2>&1; then
+    run_as_root apt-get install -y iw
+  fi
+  for wireless in /sys/class/net/*/wireless; do
+    [[ -e "${wireless}" ]] || continue
+    found=1
+    iface="$(basename "$(dirname "${wireless}")")"
+    # iw lives in /usr/sbin, which is on root's PATH but not always on the installing user's.
+    run_as_root iw dev "${iface}" set power_save off 2>/dev/null || echo "Warning: could not turn off Wi-Fi power saving on ${iface}." >&2
+  done
+  if [[ -d /etc/NetworkManager/conf.d ]]; then
+    run_as_root tee /etc/NetworkManager/conf.d/bitcade-wifi-powersave.conf >/dev/null <<'CONF'
+# Written by the Bitcade installer. Wi-Fi power saving delays or drops incoming
+# connections, which makes the cabinet hard to reach from student devices.
+# 2 turns power saving off for every Wi-Fi connection NetworkManager brings up.
+[connection]
+wifi.powersave = 2
+CONF
+    run_as_root systemctl reload NetworkManager.service >/dev/null 2>&1 || true
+  elif [[ "${found}" == "1" ]]; then
+    echo "Note: NetworkManager was not found, so Wi-Fi power saving stays off only until the next reboot." >&2
+  fi
+}
+
+print_student_upload_urls() {
+  local port suffix address
+  port="$(run_as_root awk -F= '$1 == "BITCADE_PORT" { print $2 }' "${ENV_FILE}" | tail -n 1)"
+  port="${port:-8080}"
+  suffix=":${port}"
+  if [[ "${port}" == "80" ]]; then
+    suffix=""
+  fi
+  if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
+    printf '  http://%s.local%s/student\n' "$(hostname)" "${suffix}"
+  fi
+  for address in $(hostname -I 2>/dev/null); do
+    [[ "${address}" == *:* ]] && continue
+    printf '  http://%s%s/student\n' "${address}" "${suffix}"
+  done
+}
+
 install_chromium() {
   if apt_package_has_candidate chromium-browser; then
     run_as_root apt-get install -y chromium-browser
@@ -108,12 +213,20 @@ install_chromium() {
 
 if command -v apt-get >/dev/null 2>&1; then
   run_as_root apt-get update
-  run_as_root apt-get install -y python3 python3-venv python3-pip python3-pygame rsync nodejs npm
+  run_as_root apt-get install -y python3 python3-venv python3-pip python3-pygame rsync nodejs npm avahi-daemon libnss-mdns
   install_chromium
 
   if [[ "${INSTALL_KIOSK}" == "1" ]]; then
     run_as_root apt-get install -y xserver-xorg xinit x11-xserver-utils x11-utils matchbox-window-manager unclutter
   fi
+fi
+
+enable_mdns
+if [[ -n "${SET_HOSTNAME}" ]]; then
+  configure_hostname "${SET_HOSTNAME}"
+fi
+if [[ "${WIFI_POWER_SAVE}" == "off" ]]; then
+  disable_wifi_power_save
 fi
 
 if ! command -v pnpm >/dev/null 2>&1; then
@@ -244,7 +357,9 @@ Runtime data: ${DATA_DIR}
 Environment: ${ENV_FILE}
 Service: bitcade.service
 Play URL: http://localhost:8080/play
+Student upload (the cabinet play screen shows these too):
 DONE
+print_student_upload_urls
 
 if [[ "${INSTALL_KIOSK}" == "1" ]]; then
   cat <<DONE

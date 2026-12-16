@@ -10,8 +10,10 @@ Bitcade is planned as a local classroom arcade manager: upload a student game pa
 This repo now includes a small Python browser arcade MVP:
 
 - `http://localhost:8080/play` lists approved local games.
-- `http://localhost:8080/student` lets students submit packages with the
-  short upload code shown on the Bitcade play screen.
+- `http://<cabinet-address>:8080/student` lets students submit packages from
+  their own devices. The cabinet's play screen shows that address and a short
+  upload code. Entering the code once unlocks the student's device for 60
+  minutes, so retries don't need another trip to the cabinet.
 - `http://localhost:8080/admin` shows installed game records and confirms the runtime data directory.
 - Sample games live in `samples/games/` and seed into the local data directory on first run.
 - Runtime state is intentionally outside git. Use `.env.example` for local settings and see the install strategy for Raspberry Pi deployment.
@@ -39,6 +41,8 @@ For Raspberry Pi OS Lite/headless installs with a connected monitor and keyboard
 ```bash
 scripts/install-pi.sh --with-kiosk
 ```
+
+To give the cabinet a stable name students can type, such as `http://bitcade.local:8080/student`, add `--hostname bitcade`. See [Network access for student uploads](docs/resources/bitcade-install-strategy.md#network-access-for-student-uploads) for what the installer changes on the network side and how to troubleshoot a device that can't reach the cabinet.
 
 The installer deploys code to `/opt/bitcade/app`, builds a Python virtual environment in `/opt/bitcade/venv`, stores local configuration in `/etc/bitcade/bitcade.env`, and keeps the SQLite database and game files in `/var/lib/bitcade`. Existing local data is preserved on reinstall. If `chromium-browser` is unavailable on your Raspberry Pi OS release, the installer falls back to the `chromium` package. The `--with-kiosk` option also installs minimal X packages and enables Chromium on tty1 through `bitcade-kiosk.service`; reboot to enter kiosk mode.
 
