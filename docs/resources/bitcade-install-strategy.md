@@ -78,14 +78,21 @@ the cabinet over the school network.
 
 ### How students find the cabinet
 
-The cabinet's play screen shows the student upload address and a short upload code
-while the cabinet is on a network. A cabinet that normally runs offline can be
-plugged into Ethernet for an upload session: the address and code appear on the
-play screen within about a minute and disappear again when the cable comes out.
-The code is drawn only on the cabinet's own display; other devices that open `/play`
-don't receive it. A student opens the address, enters the code once, and that device
-can upload for 60 minutes. Failed uploads keep the form filled in, so the student can
-fix the package and submit again without going back to the cabinet.
+On the cabinet, **Student Upload** in the top menu shows the student upload
+address and a short upload code in large type, with nothing to click or fill in,
+so it works with gamepad controls. Back returns to the games. The play screen
+shows the same address and code in a smaller banner.
+
+Both appear only while the cabinet is on a network. A cabinet that normally runs
+offline can be plugged into Ethernet for an upload session: the address and code
+appear within about a minute and disappear again when the cable comes out. They
+are drawn only on the cabinet's own display; other devices that open `/play` or
+`/student` don't receive the code.
+
+On a lab computer, `/student` asks for the code first. Entering it unlocks that
+computer for 60 minutes and reveals the upload form. Failed uploads keep the form
+filled in, so the student can fix the package and submit again without going back
+to the cabinet.
 
 The address list on the play screen and the admin page comes from, in order:
 
@@ -105,7 +112,7 @@ journalctl -u bitcade.service | grep "Student upload"
 
 To hide the address and code from the play screen, turn off **Show the student
 upload address and code on the cabinet's play screen** under Admin, Branding. The
-code is still available on the cabinet at `/student/code`.
+cabinet's Student Upload page still shows them.
 
 ### What the installer changes
 

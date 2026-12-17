@@ -98,9 +98,14 @@ To-do:
   cabinet-only `/student/code.json`, and can be turned off in Branding.
 - [x] Keep upload access across a failed validation attempt. The pass covers
   retries, and the background uploader keeps the form filled in on failure.
-- [x] Show the student upload address on the kiosk, the `/student/code` page,
-  and the admin page, from `BITCADE_PUBLIC_URL`, a verified `.local` name, and
-  detected IPv4 addresses.
+- [x] Show the student upload address on the kiosk, the cabinet's Student
+  Upload page, and the admin page, from `BITCADE_PUBLIC_URL`, a verified `.local`
+  name, and detected IPv4 addresses.
+- [x] Split `/student` by where it is opened. On the cabinet it shows only the
+  address and code, with no form fields and gamepad navigation left on, so the
+  code is one menu choice away. On a lab computer it shows only the code step
+  until unlocked, then the upload form, checklist, and install profile.
+  `/student/code` now redirects the cabinet to `/student`.
 - [x] Upload in the background with a progress bar, show errors inline, and
   warn before leaving the page mid-upload.
 - [ ] Replace single-line upload errors with a per-check validation report that

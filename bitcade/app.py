@@ -1381,20 +1381,21 @@ UPLOAD_CALLOUT_SCRIPT = """
             const code = document.querySelector("[data-upload-code]");
             const address = document.querySelector("[data-upload-address]");
             const callout = document.querySelector("[data-upload-callout]");
+            const offline = document.querySelector("[data-upload-offline]");
             if (!code || !window.fetch) return;
             let shownAddress = null;
             const renderAddress = (data) => {
               const key = JSON.stringify([data.upload_url || "", data.other_urls || []]);
-              if (!address || key === shownAddress) return;
+              if (key === shownAddress) return;
               shownAddress = key;
+              const online = Boolean(data.upload_url);
+              if (callout) callout.hidden = !online;
+              if (offline) offline.hidden = online;
+              if (!address || !online) return;
               address.replaceChildren();
-              if (!data.upload_url) {
-                address.textContent = %s;
-                return;
-              }
               const primary = document.createElement("strong");
               primary.textContent = data.upload_url;
-              address.append("Upload games from your device at ", primary);
+              address.append(primary);
               if (Array.isArray(data.other_urls) && data.other_urls.length) {
                 const others = document.createElement("span");
                 others.className = "upload-address-others";
@@ -1414,7 +1415,6 @@ UPLOAD_CALLOUT_SCRIPT = """
                 const data = await response.json();
                 if (data.code && code.textContent !== data.code) code.textContent = data.code;
                 renderAddress(data);
-                if (callout) callout.hidden = !data.upload_url;
               } catch (error) {
                 // Bitcade may be restarting; the next tick tries again.
               }
@@ -1422,7 +1422,7 @@ UPLOAD_CALLOUT_SCRIPT = """
             window.setInterval(refresh, 10000);
           })();
           </script>
-""" % json.dumps(NO_NETWORK_ADDRESS_TEXT)
+"""
 
 
 # Sends a student upload in the background so the page can show progress, and keeps the
@@ -2149,6 +2149,8 @@ class BitcadeApp:
             return self.launch_game(start_response, game_id)
         if path.startswith("/play/"):
             return self.render_game_info(start_response, safe_url_path(path.removeprefix("/play/")))
+        if path == "/student" and self.is_local_request(environ):
+            return self.response(start_response, "200 OK", self.render_cabinet_student_page(), headers=[("Cache-Control", "no-store")])
         if path == "/student":
             query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
             return self.response(
@@ -2171,7 +2173,8 @@ class BitcadeApp:
                 return self.response(start_response, "403 Forbidden", b"Upload code is only available on the Bitcade host display.", "text/plain; charset=utf-8")
             if path == "/student/code.json":
                 return self.handle_local_student_code_json(start_response)
-            return self.response(start_response, "200 OK", self.render_local_student_code())
+            # The cabinet's Student Upload page now shows the code; keep the old address working.
+            return self.redirect(start_response, "/student")
         if path == "/student/guides":
             return self.response(start_response, "200 OK", self.render_upload_guides(base_path="/student/guides", back_link="/student"))
         if path.startswith("/student/guides/") and path.endswith("/template.zip"):
@@ -2879,8 +2882,9 @@ class BitcadeApp:
     ) -> str:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
         upload_stem = slugify(Path(filename).stem)
-        upload_path = self.uploads_dir / f"{timestamp}-{upload_stem}.zip"
-        with upload_path.open("wb") as target:
+        # The random part keeps two same-named uploads in the same second from sharing a file.
+        upload_path = self.uploads_dir / f"{timestamp}-{token_urlsafe(6)}-{upload_stem}.zip"
+        with upload_path.open("xb") as target:
             shutil.copyfileobj(uploaded_file, target)
         with tempfile.TemporaryDirectory(dir=self.data_dir) as temp_name:
             temp_dir = Path(temp_name)
@@ -4445,50 +4449,58 @@ class BitcadeApp:
         )
         return self.html_page("Play", body, body_class="play-page")
 
-    def render_upload_address(self) -> str:
-        urls = self.student_upload_urls()
+    def render_upload_address_links(self, urls: list[str]) -> str:
+        """The first upload address in bold, then any alternatives. Callers supply the surrounding words."""
         if not urls:
-            return f'<p class="upload-address" data-upload-address>{html.escape(NO_NETWORK_ADDRESS_TEXT)}</p>'
+            return ""
         others = ""
         if len(urls) > 1:
             others = ' <span class="upload-address-others">or ' + "".join(f"<span>{html.escape(url)}</span>" for url in urls[1:]) + "</span>"
-        return f'<p class="upload-address" data-upload-address>Upload games from your device at <strong>{html.escape(urls[0])}</strong>{others}</p>'
+        return f"<strong>{html.escape(urls[0])}</strong>{others}"
 
     def render_upload_callout(self, branding: dict[str, Any]) -> str:
         upload_label = html.escape(str(branding.get("student_upload_label") or "Student upload code"))
+        urls = self.student_upload_urls()
         # An offline cabinet is the normal state between upload sessions, so show nothing until it has an address.
-        hidden = "" if self.student_upload_urls() else " hidden"
+        hidden = "" if urls else " hidden"
         return f"""
           <div class="upload-callout" data-upload-callout aria-live="polite"{hidden}>
             <p class="screen-code">{upload_label} <strong data-upload-code>{self.current_screen_code()}</strong></p>
-            {self.render_upload_address()}
+            <p class="upload-address">Upload games from a lab computer at <span data-upload-address>{self.render_upload_address_links(urls)}</span></p>
           </div>
           {UPLOAD_CALLOUT_SCRIPT}
         """
 
-    def render_local_student_code(self) -> bytes:
+    def render_cabinet_student_page(self) -> bytes:
+        """Student Upload as the cabinet shows it: the address and code, and nothing to type into.
+
+        The cabinet only has gamepad controls, so this page needs no clicks to reveal the code,
+        and Back (or the single button) returns to the games.
+        """
         branding = self.branding()
         upload_label = html.escape(str(branding.get("student_upload_label") or "Student upload code"))
-        code = self.current_screen_code()
+        urls = self.student_upload_urls()
         minutes = STUDENT_PASS_SECONDS // 60
+        online_hidden = "" if urls else " hidden"
+        offline_hidden = " hidden" if urls else ""
         body = f"""
-        <section class="hero compact">
-          <p class="eyebrow">Local host only</p>
-          <h1>{upload_label}</h1>
-          <p>Students open the address below on their own device and enter this code. The code unlocks that device for {minutes} minutes, so a student can fix problems and upload again without coming back to the cabinet.</p>
-          <p class="screen-code"><strong data-upload-code>{code}</strong><a class="button secondary small" href="/student/code">Refresh</a></p>
-          {self.render_upload_address()}
-          <p>This page is only available from the Bitcade machine itself and refreshes automatically.</p>
+        <span data-cabinet-back="/play" hidden></span>
+        <section class="hero compact cabinet-upload">
+          <p class="eyebrow">{upload_label}</p>
+          <h1>Upload a game from a lab computer</h1>
+          <ol class="cabinet-steps" data-upload-callout aria-live="polite"{online_hidden}>
+            <li>On a lab computer, open <span class="upload-address" data-upload-address>{self.render_upload_address_links(urls)}</span></li>
+            <li>Enter this code: <strong class="cabinet-code" data-upload-code>{self.current_screen_code()}</strong></li>
+            <li>Upload your game. The code unlocks that computer for {minutes} minutes, so you can fix problems and upload again without coming back here.</li>
+          </ol>
+          <p class="notice" data-upload-offline{offline_hidden}>This cabinet isn't on the school network right now. Connect it, for example by plugging in its network cable, and the address and code appear here on their own.</p>
         </section>
         <div class="form-actions">
-          <a class="button secondary" href="/student">Back to student upload</a>
-          <a class="button secondary" href="/play">Back to play menu</a>
+          <a class="button" href="/play" data-nav-start>Back to games</a>
         </div>
-        <script>
-          window.setTimeout(() => window.location.reload(), 60000);
-        </script>
+        {UPLOAD_CALLOUT_SCRIPT}
         """
-        return self.html_page("Student Upload Code", body, body_class="no-gamepad-nav")
+        return self.html_page("Student Upload", body, body_class="cabinet-upload-page")
 
     def render_game_info(self, start_response, game_id: str):
         with self.connect() as conn:
@@ -4936,6 +4948,14 @@ class BitcadeApp:
               <p>Your upload is pending teacher approval. Open it here to confirm the package launches on Bitcade before your teacher reviews it.</p>
               <a class="button" href="/student/games/{html.escape(preview_game_id)}/preview?token={html.escape(quote(preview_token))}" data-nav-start>Preview game</a>
             </section>"""
+        if pass_seconds_left > 0:
+            steps = f"""
+            {self.render_student_upload_panel(pass_seconds_left)}
+            {self.render_submission_checklist()}
+            {self.render_install_profile_panel(compact=True)}
+            """
+        else:
+            steps = self.render_student_unlock_panel()
         body = f"""
         <section class="hero compact">
           <p class="eyebrow">Student upload</p>
@@ -4944,25 +4964,25 @@ class BitcadeApp:
         </section>
         {alert}
         {preview}
-        {self.render_student_upload_panel(pass_seconds_left) if pass_seconds_left > 0 else self.render_student_unlock_panel()}
-        {self.render_install_profile_panel(compact=True)}
-        {self.render_submission_checklist()}
+        {steps}
         """
         return self.html_page("Student Upload", body)
 
     def render_student_unlock_panel(self) -> str:
         minutes = STUDENT_PASS_SECONDS // 60
+        play_screen = " It's also on the cabinet's play screen." if self.branding().get("show_student_upload", True) else ""
         return f"""
         <section class="panel">
-          <h2>Unlock uploads on this device</h2>
-          <p>Find the upload code on the Bitcade cabinet's play screen and enter it here. The code unlocks this device for {minutes} minutes, so you can fix problems and upload again without going back to the cabinet.</p>
+          <h2>Step 1: Enter the cabinet code</h2>
+          <p>On the Bitcade cabinet, choose <strong>Student Upload</strong> from the menu to see the code.{play_screen}</p>
           <form class="edit-form" action="/student/unlock" method="post">
             <div class="field-row">
               <label>Upload code <input name="screen_code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="off" required></label>
             </div>
             <button class="button" type="submit">Unlock uploads</button>
           </form>
-          <p>Reference guides: <a href="/student/guides/p5js">p5.js</a> · <a href="/student/guides/scratch">Scratch</a> · <a href="/student/guides">All student formats</a></p>
+          <p>The code unlocks this computer for {minutes} minutes, so you can fix problems and upload again without going back to the cabinet.</p>
+          <p>Getting your game ready? Guides: <a href="/student/guides/p5js">p5.js</a> · <a href="/student/guides/scratch">Scratch</a> · <a href="/student/guides">All student formats</a></p>
         </section>
         """
 
@@ -4971,8 +4991,8 @@ class BitcadeApp:
         minute_word = "minute" if minutes_left == 1 else "minutes"
         return f"""
         <section class="panel">
-          <h2>Upload package</h2>
-          <p class="pass-status">Uploads are unlocked on this device for about {minutes_left} more {minute_word}.</p>
+          <h2>Step 2: Upload your game</h2>
+          <p class="pass-status">Uploads are unlocked on this computer for about {minutes_left} more {minute_word}.</p>
           <form id="student-upload-form" class="edit-form" action="/student/upload" method="post" enctype="multipart/form-data">
             <label>Zip package <input type="file" name="package" accept=".zip" required></label>
             <label>Thumbnail <input type="file" name="thumbnail" accept="image/png,image/jpeg,image/gif,image/webp"></label>
@@ -4992,12 +5012,18 @@ class BitcadeApp:
 
     def render_network_access_panel(self) -> str:
         minutes = STUDENT_PASS_SECONDS // 60
-        banner = "shown on the cabinet's play screen" if self.branding().get("show_student_upload", True) else "on the cabinet's <code>/student/code</code> page (the play-screen banner is off in Branding)"
+        urls = self.student_upload_urls()
+        address = (
+            f'<p class="upload-address">Students upload at {self.render_upload_address_links(urls)}</p>'
+            if urls
+            else f'<p class="upload-address">{html.escape(NO_NETWORK_ADDRESS_TEXT)}</p>'
+        )
+        play_screen = " It is also on the play screen." if self.branding().get("show_student_upload", True) else " The play-screen banner is off in Branding."
         return f"""
         <section class="panel">
           <h2>Student network access</h2>
-          {self.render_upload_address()}
-          <p>Students enter the code {banner}. One code unlocks their device for {minutes} minutes.</p>
+          {address}
+          <p>Students get the code from the cabinet's Student Upload page.{play_screen} One code unlocks their computer for {minutes} minutes.</p>
           <p>If a student device can't open these addresses, it is usually on a different network from the cabinet. Guest and student Wi-Fi networks often block devices from reaching each other. See the Network access section of the install guide.</p>
         </section>
         """

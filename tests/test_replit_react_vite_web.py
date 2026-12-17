@@ -374,13 +374,6 @@ class ReplitReactViteWebTests(unittest.TestCase):
         self.assertNotIn('name="description" required', rendered)
         self.assertNotIn('name="display_width" min="1" value="1900" required', rendered)
 
-    def test_upload_code_page_has_refresh_controls(self) -> None:
-        rendered = self.app.render_local_student_code().decode("utf-8")
-
-        self.assertIn('no-gamepad-nav', rendered)
-        self.assertIn('href="/student/code">Refresh</a>', rendered)
-        self.assertIn("window.location.reload()", rendered)
-
     def test_upload_multipart_can_validate_screen_code_before_large_package(self) -> None:
         boundary = "bitcade-test-boundary"
         payload = b"PK\x03\x04" + (b"x" * 1_000_000)
@@ -665,7 +658,8 @@ class ReplitReactViteWebTests(unittest.TestCase):
         self.assertIn("Lincoln Arcade", rendered)
         self.assertIn("Play student projects", rendered)
         self.assertNotIn("Class code", rendered)
-        code_page = self.app.render_local_student_code().decode("utf-8")
+        self.app.detect_network_addresses = lambda: []
+        code_page = self.app.render_cabinet_student_page().decode("utf-8")
         self.assertIn("Class code", code_page)
         self.assertIn("--bg: #001122", rendered)
         self.assertIn("layout-compact", rendered)

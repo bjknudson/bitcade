@@ -221,16 +221,23 @@ class NetworkAccessTests(unittest.TestCase):
         _, _, body, _ = self.call("/student/pass", cookie=expired)
         self.assertFalse(json.loads(body)["active"])
 
-    def test_student_page_shows_unlock_form_until_device_has_pass(self) -> None:
+    def test_lab_computer_sees_only_the_code_step_until_unlocked(self) -> None:
         _, _, locked, _ = self.call("/student")
-        self.assertIn('action="/student/unlock"', locked.decode("utf-8"))
-        self.assertNotIn('action="/student/upload"', locked.decode("utf-8"))
+        locked_page = locked.decode("utf-8")
+        self.assertIn("Step 1: Enter the cabinet code", locked_page)
+        self.assertIn('action="/student/unlock"', locked_page)
+        self.assertNotIn('action="/student/upload"', locked_page)
+        self.assertNotIn("Build for this Bitcade", locked_page)
+        self.assertNotIn("Submission checklist", locked_page)
 
         _, headers, unlocked, _ = self.call("/student", cookie=self.pass_cookie())
         page = unlocked.decode("utf-8")
+        self.assertIn("Step 2: Upload your game", page)
         self.assertIn('id="student-upload-form"', page)
         self.assertNotIn('name="screen_code"', page)
-        self.assertIn("unlocked on this device", page)
+        self.assertIn("unlocked on this computer", page)
+        self.assertIn("Submission checklist", page)
+        self.assertIn("Build for this Bitcade", page)
         self.assertEqual(headers["Cache-Control"], "no-store")
 
     def test_upload_with_pass_needs_no_code_and_returns_json(self) -> None:
@@ -341,9 +348,45 @@ class NetworkAccessTests(unittest.TestCase):
         self.assertEqual(data["code"], self.app.current_screen_code())
         self.assertEqual(data["upload_url"], "http://10.0.4.17:8080/student")
 
-    def test_code_page_shows_student_upload_address(self) -> None:
-        page = self.app.render_local_student_code().decode("utf-8")
-        self.assertIn("http://10.0.4.17:8080/student", page)
+    def test_cabinet_student_page_shows_code_and_address_without_forms(self) -> None:
+        status, headers, body, _ = self.call("/student", remote=CABINET)
+        page = body.decode("utf-8")
+
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertIn(f'data-upload-code>{self.app.current_screen_code()}<', page)
+        self.assertIn("<strong>http://10.0.4.17:8080/student</strong>", page)
+        self.assertIn("/student/code.json", page)
+        self.assertNotIn("<form", page)
+        self.assertNotIn("<textarea", page)
+        self.assertNotIn('name="package"', page)
+
+    def test_cabinet_student_page_works_with_gamepad_only(self) -> None:
+        _, _, body, _ = self.call("/student", remote=CABINET)
+        page = body.decode("utf-8")
+
+        body_tag = page[page.index("<body"):page.index(">", page.index("<body")) + 1]
+        self.assertNotIn("no-gamepad-nav", body_tag)
+        self.assertIn("cabinet-upload-page", body_tag)
+        self.assertIn('<a class="button" href="/play" data-nav-start>Back to games</a>', page)
+        self.assertIn('data-cabinet-back="/play"', page)
+
+    def test_cabinet_student_page_explains_when_cabinet_is_offline(self) -> None:
+        self.app.detect_network_addresses = lambda: []
+        _, _, body, _ = self.call("/student", remote=CABINET)
+        page = body.decode("utf-8")
+
+        self.assertIn('data-upload-callout aria-live="polite" hidden', page)
+        self.assertIn("isn't on the school network", page)
+        self.assertNotIn("data-upload-offline hidden", page)
+
+    def test_old_code_page_sends_cabinet_to_student_page(self) -> None:
+        status, headers, _, _ = self.call("/student/code", remote=CABINET)
+        self.assertEqual(status, "302 Found")
+        self.assertEqual(headers["Location"], "/student")
+
+        status, _, _, _ = self.call("/student/code", remote=STUDENT_DEVICE)
+        self.assertEqual(status, "403 Forbidden")
 
     # Address detection
 
@@ -362,10 +405,10 @@ class NetworkAccessTests(unittest.TestCase):
             ],
         )
 
-    def test_missing_network_address_is_explained(self) -> None:
+    def test_missing_network_address_is_explained_on_admin_page(self) -> None:
         self.app.detect_network_addresses = lambda: []
         self.assertEqual(self.app.student_upload_urls(), [])
-        self.assertIn("no network address", self.app.render_upload_address())
+        self.assertIn("no network address", self.app.render_network_access_panel())
 
     # Parallel uploads
 

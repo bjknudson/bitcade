@@ -58,6 +58,14 @@ p { color: var(--muted); font-size: 1.05rem; }
 .upload-address-others { display: inline-flex; flex-wrap: wrap; gap: 0.2rem 0.6rem; font-size: 0.9em; }
 .upload-address-others span { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; overflow-wrap: anywhere; }
 .pass-status { color: var(--accent); font-weight: 700; }
+.cabinet-upload { max-width: 80rem; }
+.cabinet-upload h1 { font-size: clamp(2.2rem, 5vw, 4.4rem); }
+.cabinet-steps { display: grid; gap: 1.4rem; margin: 2rem 0 1.5rem; padding-left: 2.2rem; color: var(--text); font-size: clamp(1.2rem, 2.2vw, 1.9rem); line-height: 1.35; }
+.cabinet-steps[hidden] { display: none; }
+.cabinet-steps li::marker { color: var(--accent); font-weight: 900; }
+.cabinet-steps li:last-child { color: var(--muted); font-size: 0.75em; }
+.cabinet-steps .upload-address strong { color: var(--accent); }
+.cabinet-code { display: block; margin-top: 0.3rem; color: var(--accent-2); font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: clamp(3.5rem, 10vw, 7rem); letter-spacing: 0.14em; line-height: 1; }
 .upload-status { display: grid; gap: 0.6rem; margin-top: 1rem; }
 .upload-status[hidden], .upload-status progress[hidden] { display: none; }
 .upload-status p { margin: 0; color: var(--text); }

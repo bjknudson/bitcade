@@ -10,10 +10,12 @@ Bitcade is planned as a local classroom arcade manager: upload a student game pa
 This repo now includes a small Python browser arcade MVP:
 
 - `http://localhost:8080/play` lists approved local games.
-- `http://<cabinet-address>:8080/student` lets students submit packages from
-  their own devices. The cabinet's play screen shows that address and a short
-  upload code. Entering the code once unlocks the student's device for 60
-  minutes, so retries don't need another trip to the cabinet.
+- `/student` depends on where it is opened. On the cabinet itself it shows the
+  student upload address and a short upload code, with nothing to fill in, so it
+  works with gamepad controls. On a lab computer
+  (`http://<cabinet-address>:8080/student`) it asks for that code first, then
+  reveals the upload form. One code unlocks the computer for 60 minutes, so
+  retries don't need another trip to the cabinet.
 - `http://localhost:8080/admin` shows installed game records and confirms the runtime data directory.
 - Sample games live in `samples/games/` and seed into the local data directory on first run.
 - Runtime state is intentionally outside git. Use `.env.example` for local settings and see the install strategy for Raspberry Pi deployment.
@@ -27,6 +29,11 @@ pip install -r requirements.txt
 cp .env.example .env
 python -m bitcade.app
 ```
+
+Opening `/student` on the machine running Bitcade shows the cabinet view (the code).
+To see the lab-computer upload form, open the address Bitcade prints at startup
+from another device, or from this machine using its network address instead of
+`localhost`.
 
 ### Install on a Raspberry Pi
 
