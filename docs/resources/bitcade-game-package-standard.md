@@ -296,6 +296,13 @@ duplicate the jump key. For example, if Player 1 jumps with `ArrowUp`, use
 `controls.player1.a` to `Space` or another action key. The mapping describes the
 keys the game expects, not the physical button labels.
 
+A teacher can fix the Player 1 and Player 2 mappings after upload on the admin
+edit page, along with the input flags such as **Supports gamepad**. Saving
+rewrites `bitcade.json`, and the new keys apply the next time the game launches.
+Choosing **Not used** removes that button's key. The edit page keeps any key
+already in the package, plus controls it doesn't show, such as extra buttons and
+`controls.system`.
+
 ## 10. Local install profile compatibility
 
 `bitcade.json` describes what the game expects. The local install profile

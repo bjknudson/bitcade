@@ -130,16 +130,26 @@ KEY_OPTIONS = (
     "Enter",
     "Escape",
     "Shift",
-    "W",
-    "A",
-    "S",
-    "D",
-    "F",
-    "G",
-    "R",
     "Slash",
     "Period",
+    *(chr(code) for code in range(ord("A"), ord("Z") + 1)),
 )
+# The cabinet buttons an admin can remap after upload, by metadata section and form-field prefix.
+# Player 2 has no Start button on the cabinet. The game's "system" keys are left alone: holding
+# Menu exits through the cabinet profile, not through a key sent to the game.
+EDITABLE_CONTROL_SECTIONS = (
+    ("player1", "p1", "Player 1", CABINET_PLAYER1_CONTROLS),
+    ("player2", "p2", "Player 2", CABINET_PLAYER2_CONTROLS),
+)
+CONTROL_LABELS = {
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "a": "Main action",
+    "b": "Second action",
+    "start": "Start",
+}
 BINDING_PATTERN = re.compile(r"^(button:\d+|axis:\d+:[+-])$")
 BINDING_TOKEN_PATTERN = re.compile(r"(button:\d+|axis:\d+:[+-])")
 DEVICE_PATTERN = re.compile(r"^gamepad:\d+$")
@@ -1172,6 +1182,41 @@ GAME_FIT_SCRIPT = """
 """
 
 
+def script_json(value: Any) -> str:
+    """JSON for embedding in an inline <script>. Escapes <, > and & so a string can't close the tag."""
+    return json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def apply_control_form(form: dict[str, list[str]], current: Any) -> dict[str, Any]:
+    """The game's controls with the cabinet buttons the admin form covers replaced by its choices.
+
+    A blank choice means the game doesn't use that button. Anything the form doesn't cover, such as
+    extra buttons a package declares or its system keys, stays as it was. A key outside KEY_OPTIONS
+    is accepted only if the game already had it on that button, so the form can keep package keys
+    it doesn't list.
+    """
+    controls = json.loads(json.dumps(current)) if isinstance(current, dict) else {}
+    for section_key, prefix, section_label, buttons in EDITABLE_CONTROL_SECTIONS:
+        fields = {button: f"{prefix}_{button}" for button in buttons}
+        if not any(field in form for field in fields.values()):
+            continue
+        existing = controls.get(section_key)
+        section = dict(existing) if isinstance(existing, dict) else {}
+        for button, field in fields.items():
+            value = first_form_value(form, field).strip()
+            if not value:
+                section.pop(button, None)
+                continue
+            if value not in KEY_OPTIONS and value != str(section.get(button, "")):
+                raise ValueError(f"{section_label} {CONTROL_LABELS[button]} must be one of the listed keys.")
+            section[button] = value
+        if section:
+            controls[section_key] = section
+        else:
+            controls.pop(section_key, None)
+    return controls
+
+
 def game_input_script(profile: dict[str, Any], controls: dict[str, Any], return_path: str) -> str:
     profile = normalize_cabinet_profile(profile)
     keymap: dict[str, dict[str, Any]] = {}
@@ -1197,7 +1242,7 @@ def game_input_script(profile: dict[str, Any], controls: dict[str, Any], return_
     return f"""
         <script>
         (() => {{
-          const config = {json.dumps(payload)};
+          const config = {script_json(payload)};
           const frame = document.querySelector(".game-frame");
           if (!frame || !("getGamepads" in navigator)) return;
 
@@ -3469,7 +3514,7 @@ class BitcadeApp:
 
         def key(name: str, default: str) -> str:
             value = form.get(name, "").strip()
-            return value or default
+            return value if value in KEY_OPTIONS else default
 
         controls: dict[str, Any] = {
             "player1": {
@@ -3794,6 +3839,7 @@ class BitcadeApp:
             "requiresKeyboard": bool_from_form(form, "requires_keyboard"),
             "requiresMouse": bool_from_form(form, "requires_mouse"),
             "supportsGamepad": bool_from_form(form, "supports_gamepad"),
+            "allowsSharedKeyboard": bool_from_form(form, "allows_shared_keyboard"),
         }
         display_width = int(first_form_value(form, "display_width", "0") or "0")
         display_height = int(first_form_value(form, "display_height", "0") or "0")
@@ -3823,6 +3869,7 @@ class BitcadeApp:
                 raise ValueError("Game not found.")
             metadata_path = game_dir / "bitcade.json"
             metadata = read_metadata(game_dir)
+            controls = apply_control_form(form, metadata.get("controls"))
             metadata.update(
                 {
                     "title": title,
@@ -3839,6 +3886,7 @@ class BitcadeApp:
                         "simultaneous": bool_from_form(form, "simultaneous"),
                     },
                     "input": {**metadata.get("input", {}), **input_meta},
+                    "controls": controls,
                     "display": {
                         "width": display_width,
                         "height": display_height,
@@ -4824,12 +4872,38 @@ class BitcadeApp:
         </section>
         """
 
-    def render_key_select(self, name: str, label: str, selected: str) -> str:
+    def render_key_select(self, name: str, label: str, selected: str, *, allow_unused: bool = False) -> str:
+        keys = list(KEY_OPTIONS)
+        if selected and selected not in keys:
+            # Keep a key the package declared even though the list doesn't offer it.
+            keys.insert(0, selected)
         options = "".join(
             f'<option value="{html.escape(key)}"{" selected" if key == selected else ""}>{html.escape(key)}</option>'
-            for key in KEY_OPTIONS
+            for key in keys
         )
+        if allow_unused:
+            options = f'<option value=""{" selected" if not selected else ""}>Not used</option>' + options
         return f'<label>{html.escape(label)} <select name="{html.escape(name)}">{options}</select></label>'
+
+    def render_control_mapping_fields(self, controls: Any) -> str:
+        """Admin key pickers for each cabinet button, preset to what the game uses now."""
+        controls = controls if isinstance(controls, dict) else {}
+        sections = []
+        for section_key, prefix, section_label, buttons in EDITABLE_CONTROL_SECTIONS:
+            current = controls.get(section_key)
+            current = current if isinstance(current, dict) else {}
+            selects = "".join(
+                self.render_key_select(f"{prefix}_{button}", CONTROL_LABELS[button], str(current.get(button) or ""), allow_unused=True)
+                for button in buttons
+            )
+            note = "<p>Leave Player 2 on Not used for one-player games. The cabinet has no Player 2 Start button.</p>" if section_key == "player2" else ""
+            sections.append(f"""
+          <h2>{html.escape(section_label)} controls</h2>
+          {note}
+          <div class="field-row input-map">{selects}</div>""")
+        return f"""
+          <p><strong>Keys the game listens for.</strong> When a player uses a cabinet button, Bitcade sends the game the key chosen here. Choose the key the game's code uses for each action, or Not used for a button the game ignores. Changes take effect the next time the game launches.</p>
+          {"".join(sections)}"""
 
     def render_student_metadata_fields(self) -> str:
         profile = self.install_profile()
@@ -4887,6 +4961,7 @@ class BitcadeApp:
             <label>Scaling <select name="display_scaling">{scaling_options}</select></label>
             <label>Speed model <select name="speed_model">{speed_options}</select></label>
           </div>
+          <p><strong>Keys your game listens for.</strong> When a player uses a cabinet button, Bitcade sends your game the key chosen here. Choose the key your game's code uses for each action.</p>
           <h2>Player 1 controls</h2>
           <div class="field-row input-map">
             {self.render_key_select("p1_up", "Up", "ArrowUp")}
@@ -5828,6 +5903,7 @@ class BitcadeApp:
         metadata = read_metadata(self.games_dir / game_id)
         diagnostics_panel = self.render_import_diagnostics(metadata)
         compatibility_panel = self.render_cabinet_compatibility_panel(metadata)
+        input_meta = metadata.get("input") if isinstance(metadata.get("input"), dict) else {}
         platform_options = "".join(
             f'<option value="{html.escape(platform)}"{" selected" if platform == game["platform"] else ""}>{html.escape(platform)}</option>'
             for platform in sorted(SUPPORTED_PLATFORMS)
@@ -5857,9 +5933,9 @@ class BitcadeApp:
         thumbnail_preview = self.render_thumbnail(game)
         body = f"""
         <section class="hero compact">
-          <p class="eyebrow">Edit pending package</p>
+          <p class="eyebrow">Edit game</p>
           <h1>{html.escape(game['title'])}</h1>
-          <p>Update display metadata before approving the game for the arcade menu.</p>
+          <p>Fix the details, input, and cabinet controls a student chose at upload. Pending games still need approval before they appear in the arcade menu.</p>
         </section>
         {diagnostics_panel}
         {compatibility_panel}
@@ -5885,7 +5961,9 @@ class BitcadeApp:
             <label><input type="checkbox" name="requires_keyboard" {"checked" if game['requires_keyboard'] else ""}> Requires keyboard</label>
             <label><input type="checkbox" name="requires_mouse" {"checked" if game['requires_mouse'] else ""}> Requires mouse</label>
             <label><input type="checkbox" name="supports_gamepad" {"checked" if game['supports_gamepad'] else ""}> Supports gamepad</label>
+            <label><input type="checkbox" name="allows_shared_keyboard" {"checked" if input_meta.get('allowsSharedKeyboard') else ""}> Allows shared keyboard</label>
           </div>
+          {self.render_control_mapping_fields(metadata.get("controls"))}
           <h2>Display</h2>
           <div class="field-row">
             <label>Viewport width <input type="number" name="display_width" min="1" value="{html.escape(str(display_width))}" required></label>
