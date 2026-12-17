@@ -93,13 +93,15 @@ To-do:
 - [x] Let a student finish a package on their own device without a round trip.
   The device pass replaces a longer code lifetime; the code itself still rotates
   every 120 seconds.
-- [x] Show the current upload code on the `/play` kiosk screen. It renders only
-  for requests from the cabinet itself (`is_local_request`), refreshes from the
-  cabinet-only `/student/code.json`, and can be turned off in Branding.
+- [x] Show the current upload code on the cabinet without driving the kiosk to a
+  hidden page. Decided: the code appears only on the cabinet's Student Upload
+  page (one menu choice from `/play`), never on the play screen. It renders only
+  for requests from the cabinet itself (`is_local_request`) and refreshes from the
+  cabinet-only `/student/code.json`.
 - [x] Keep upload access across a failed validation attempt. The pass covers
   retries, and the background uploader keeps the form filled in on failure.
-- [x] Show the student upload address on the kiosk, the cabinet's Student
-  Upload page, and the admin page, from `BITCADE_PUBLIC_URL`, a verified `.local`
+- [x] Show the student upload address on the cabinet's Student Upload page and
+  the admin page, from `BITCADE_PUBLIC_URL`, a verified `.local`
   name, and detected IPv4 addresses.
 - [x] Split `/student` by where it is opened. On the cabinet it shows only the
   address and code, with no form fields and gamepad navigation left on, so the

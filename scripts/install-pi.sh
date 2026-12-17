@@ -357,7 +357,7 @@ Runtime data: ${DATA_DIR}
 Environment: ${ENV_FILE}
 Service: bitcade.service
 Play URL: http://localhost:8080/play
-Student upload (the cabinet play screen shows these too):
+Student upload (the cabinet's Student Upload page shows these too):
 DONE
 print_student_upload_urls
 

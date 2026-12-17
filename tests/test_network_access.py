@@ -302,41 +302,16 @@ class NetworkAccessTests(unittest.TestCase):
 
     # Cabinet display
 
-    def test_play_page_shows_code_and_address_only_on_cabinet_display(self) -> None:
+    def test_play_page_never_shows_upload_code(self) -> None:
+        # The code lives only on the cabinet's Student Upload page.
         code = self.app.current_screen_code()
-
-        _, headers, cabinet, _ = self.call("/play", remote=CABINET)
-        cabinet_page = cabinet.decode("utf-8")
-        self.assertIn(code, cabinet_page)
-        self.assertIn("http://10.0.4.17:8080/student", cabinet_page)
-        self.assertIn("/student/code.json", cabinet_page)
-        self.assertEqual(headers["Cache-Control"], "no-store")
-
-        _, _, remote, _ = self.call("/play", remote=STUDENT_DEVICE)
-        remote_page = remote.decode("utf-8")
-        self.assertNotIn("data-upload-code", remote_page)
-        self.assertNotIn("/student/code.json", remote_page)
-
-    def test_play_page_hides_upload_banner_while_cabinet_is_offline(self) -> None:
-        # The cabinet usually runs unplugged and joins the network only for upload sessions.
-        self.app.detect_network_addresses = lambda: []
-
-        _, _, cabinet, _ = self.call("/play", remote=CABINET)
-        page = cabinet.decode("utf-8")
-        self.assertIn('data-upload-callout aria-live="polite" hidden', page)
-        self.assertIn("/student/code.json", page)
-
-        self.app.detect_network_addresses = lambda: ["10.0.4.17"]
-        self.app.network_snapshot = None
-        _, _, cabinet, _ = self.call("/play", remote=CABINET)
-        self.assertIn('data-upload-callout aria-live="polite">', cabinet.decode("utf-8"))
-
-    def test_play_page_upload_banner_can_be_turned_off(self) -> None:
-        self.app.update_branding_settings({"show_student_upload": ["0"]}, {})
-
-        _, _, cabinet, _ = self.call("/play", remote=CABINET)
-        self.assertNotIn("data-upload-code", cabinet.decode("utf-8"))
-        self.assertFalse(self.app.branding()["show_student_upload"])
+        for remote in (CABINET, STUDENT_DEVICE):
+            _, _, body, _ = self.call("/play", remote=remote)
+            page = body.decode("utf-8")
+            self.assertNotIn(f">{code}<", page)
+            self.assertNotIn("data-upload-code", page)
+            self.assertNotIn("/student/code.json", page)
+            self.assertNotIn("http://10.0.4.17:8080/student", page)
 
     def test_code_json_is_only_served_to_cabinet_display(self) -> None:
         status, _, _, _ = self.call("/student/code.json", remote=STUDENT_DEVICE)

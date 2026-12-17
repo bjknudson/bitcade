@@ -226,7 +226,6 @@ DEFAULT_BRANDING = {
     "tagline": "Choose a local game",
     "welcome_text": "Approved games are served from local Bitcade storage and launch on the Bitcade machine.",
     "student_upload_label": "Student upload code",
-    "show_student_upload": True,
     "logo_path": "",
     "mark_path": "",
     "layout": "arcade",
@@ -1372,9 +1371,9 @@ def inactivity_return_script(seconds: int, return_path: str = "/play") -> str:
 
 NO_NETWORK_ADDRESS_TEXT = "Bitcade has no network address yet. Check that the cabinet is connected to the school network."
 
-# Keeps the cabinet's upload code and address current. The code rotates every two minutes,
-# and the cabinet may only join the network (by plugging in Ethernet) when uploads are due,
-# so the callout appears when an address shows up and hides again when it goes.
+# Keeps the code and address on the cabinet's Student Upload page current. The code rotates
+# every two minutes, and the cabinet may only join the network (by plugging in Ethernet) when
+# uploads are due, so the steps appear when an address shows up and hide again when it goes.
 UPLOAD_CALLOUT_SCRIPT = """
           <script>
           (() => {
@@ -2137,7 +2136,7 @@ class BitcadeApp:
         if method == "POST":
             return self.handle_post(environ, start_response, path)
         if path == "/play":
-            return self.response(start_response, "200 OK", self.render_play(local=self.is_local_request(environ)), headers=[("Cache-Control", "no-store")])
+            return self.response(start_response, "200 OK", self.render_play())
         if path == "/leaderboards":
             query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
             return self.response(start_response, "200 OK", self.render_leaderboards(first_form_value(query, "game")))
@@ -4400,7 +4399,7 @@ class BitcadeApp:
         """
         return self.html_page("Leaderboards", body)
 
-    def render_play(self, *, local: bool = False) -> bytes:
+    def render_play(self) -> bytes:
         with self.connect() as conn:
             games = self.rows_to_games(conn.execute("SELECT * FROM games WHERE status = 'approved' ORDER BY title COLLATE NOCASE").fetchall())
         cards = []
@@ -4432,7 +4431,6 @@ class BitcadeApp:
           <p class="eyebrow">{install_name}</p>
           <h1>{tagline}</h1>
           <p>{welcome_text}</p>
-          {upload_callout}
         </section>
         <section class="grid" aria-label="Approved games">{cards}</section>
         </div>
@@ -4442,8 +4440,6 @@ class BitcadeApp:
             install_name=html.escape(str(branding.get("install_name") or "Bitcade")),
             tagline=html.escape(str(branding.get("tagline") or "Choose a local game")),
             welcome_text=html.escape(str(branding.get("welcome_text") or "")),
-            # The code proves a student is in the room, so only the cabinet's own display gets it.
-            upload_callout=self.render_upload_callout(branding) if local and branding.get("show_student_upload", True) else "",
             cards="".join(cards) or '<p class="empty">No approved games yet.</p>',
             screensaver=self.render_play_screensaver(branding),
         )
@@ -4457,19 +4453,6 @@ class BitcadeApp:
         if len(urls) > 1:
             others = ' <span class="upload-address-others">or ' + "".join(f"<span>{html.escape(url)}</span>" for url in urls[1:]) + "</span>"
         return f"<strong>{html.escape(urls[0])}</strong>{others}"
-
-    def render_upload_callout(self, branding: dict[str, Any]) -> str:
-        upload_label = html.escape(str(branding.get("student_upload_label") or "Student upload code"))
-        urls = self.student_upload_urls()
-        # An offline cabinet is the normal state between upload sessions, so show nothing until it has an address.
-        hidden = "" if urls else " hidden"
-        return f"""
-          <div class="upload-callout" data-upload-callout aria-live="polite"{hidden}>
-            <p class="screen-code">{upload_label} <strong data-upload-code>{self.current_screen_code()}</strong></p>
-            <p class="upload-address">Upload games from a lab computer at <span data-upload-address>{self.render_upload_address_links(urls)}</span></p>
-          </div>
-          {UPLOAD_CALLOUT_SCRIPT}
-        """
 
     def render_cabinet_student_page(self) -> bytes:
         """Student Upload as the cabinet shows it: the address and code, and nothing to type into.
@@ -4970,11 +4953,10 @@ class BitcadeApp:
 
     def render_student_unlock_panel(self) -> str:
         minutes = STUDENT_PASS_SECONDS // 60
-        play_screen = " It's also on the cabinet's play screen." if self.branding().get("show_student_upload", True) else ""
         return f"""
         <section class="panel">
           <h2>Step 1: Enter the cabinet code</h2>
-          <p>On the Bitcade cabinet, choose <strong>Student Upload</strong> from the menu to see the code.{play_screen}</p>
+          <p>On the Bitcade cabinet, choose <strong>Student Upload</strong> from the menu to see the code.</p>
           <form class="edit-form" action="/student/unlock" method="post">
             <div class="field-row">
               <label>Upload code <input name="screen_code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="off" required></label>
@@ -5018,12 +5000,11 @@ class BitcadeApp:
             if urls
             else f'<p class="upload-address">{html.escape(NO_NETWORK_ADDRESS_TEXT)}</p>'
         )
-        play_screen = " It is also on the play screen." if self.branding().get("show_student_upload", True) else " The play-screen banner is off in Branding."
         return f"""
         <section class="panel">
           <h2>Student network access</h2>
           {address}
-          <p>Students get the code from the cabinet's Student Upload page.{play_screen} One code unlocks their computer for {minutes} minutes.</p>
+          <p>Students get the code from the cabinet's Student Upload page. One code unlocks their computer for {minutes} minutes.</p>
           <p>If a student device can't open these addresses, it is usually on a different network from the cabinet. Guest and student Wi-Fi networks often block devices from reaching each other. See the Network access section of the install guide.</p>
         </section>
         """
@@ -5081,7 +5062,7 @@ class BitcadeApp:
             <label>Thumbnail <input type="file" name="thumbnail" accept="image/png,image/jpeg,image/gif,image/webp"></label>
             <button class="button" type="submit">Upload for approval</button>
           </form>
-          <p>Admin uploads are protected by login. Student uploads use the short code shown on the Bitcade play screen.</p>
+          <p>Admin uploads are protected by login. Student uploads use the short code shown on the cabinet's Student Upload page.</p>
         </section>
         {self.render_network_access_panel()}
         {self.render_install_profile_panel(compact=True)}
@@ -5538,7 +5519,6 @@ class BitcadeApp:
             "tagline": first_form_value(form, "tagline", str(current.get("tagline", "Choose a local game"))).strip() or "Choose a local game",
             "welcome_text": first_form_value(form, "welcome_text", str(current.get("welcome_text", ""))).strip(),
             "student_upload_label": first_form_value(form, "student_upload_label", str(current.get("student_upload_label", "Student upload code"))).strip() or "Student upload code",
-            "show_student_upload": bool_from_form(form, "show_student_upload") if "show_student_upload" in form else bool(current.get("show_student_upload", True)),
             "logo_path": str(current.get("logo_path", "")),
             "mark_path": str(current.get("mark_path", "")),
             "layout": layout,
@@ -5608,7 +5588,6 @@ class BitcadeApp:
           <label>Home page headline <input name="tagline" value="{html.escape(str(branding.get('tagline', 'Choose a local game')))}" required></label>
           <label>Welcome text <textarea name="welcome_text" required>{html.escape(str(branding.get('welcome_text', '')))}</textarea></label>
           <label>Upload code label <input name="student_upload_label" value="{html.escape(str(branding.get('student_upload_label', 'Student upload code')))}" required></label>
-          <label><input type="hidden" name="show_student_upload" value="0"><input type="checkbox" name="show_student_upload" value="1" {"checked" if branding.get("show_student_upload", True) else ""}> Show the student upload address and code on the cabinet's play screen</label>
           <h2>Logos</h2>
           <div class="field-row logo-fields">
             <div class="asset-preview">{logo_preview}</div>

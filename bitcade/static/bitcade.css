@@ -46,14 +46,7 @@ nav a { color: var(--muted); text-decoration: none; font-weight: 700; }
 h1 { font-size: clamp(2.4rem, 7vw, 5.8rem); line-height: 0.94; margin: 0 0 1rem; }
 h2 { margin: 0 0 0.2rem; font-size: 1.6rem; }
 p { color: var(--muted); font-size: 1.05rem; }
-.screen-code { display: inline-flex; gap: 0.6rem; align-items: center; padding: 0.7rem 0.9rem; border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 0.8rem; background: rgba(0, 0, 0, 0.22); color: var(--text); }
-.screen-code strong { color: var(--accent-2); font-size: 1.25rem; letter-spacing: 0.12em; }
-.upload-callout { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 1rem; }
-.upload-callout .screen-code { margin: 0; }
-.upload-callout[hidden] { display: none; }
 .upload-address { margin: 0.4rem 0; }
-.play-page .upload-callout { font-size: 1.15rem; }
-.play-page .upload-callout .screen-code strong { font-size: 1.6rem; }
 .upload-address strong { color: var(--text); font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; overflow-wrap: anywhere; }
 .upload-address-others { display: inline-flex; flex-wrap: wrap; gap: 0.2rem 0.6rem; font-size: 0.9em; }
 .upload-address-others span { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; overflow-wrap: anywhere; }
@@ -172,7 +165,7 @@ textarea { min-height: 7rem; resize: vertical; }
 .play-page .arcade-menu { width: 100%; max-width: var(--play-max-width, 96rem); }
 .play-page .grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--play-card-min, 18rem)), 1fr)); gap: var(--play-grid-gap, 1.2rem); }
 .play-page .branded-hero { max-width: min(100%, var(--play-hero-text-width, var(--play-max-width, 96rem))); }
-.play-page .branded-hero p:not(.eyebrow):not(.screen-code) { max-width: min(100%, var(--play-hero-text-width, var(--play-max-width, 96rem))); }
+.play-page .branded-hero p:not(.eyebrow) { max-width: min(100%, var(--play-hero-text-width, var(--play-max-width, 96rem))); }
 .play-page .branded-hero h1 { font-size: clamp(2rem, calc(7vw * var(--play-hero-scale, 1)), calc(5.8rem * var(--play-hero-scale, 1))); }
 .play-page.layout-compact main { padding-top: max(1rem, calc(var(--play-safe-margin, 2rem) * 0.65)); }
 .play-page.layout-compact .hero h1 { font-size: clamp(2rem, calc(5vw * var(--play-hero-scale, 1)), calc(4rem * var(--play-hero-scale, 1))); }
